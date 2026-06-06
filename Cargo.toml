@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/whiteboard-core",
+    "crates/whiteboard-document",
+    "crates/whiteboard-renderer",
+    "crates/whiteboard-pdf",
+    "crates/whiteboard-ml",
+    "crates/desktop-app",
+]
+# `cargo run` from the workspace root launches the desktop frontend.
+default-members = ["crates/desktop-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Whiteboard contributors"]
+
+[workspace.dependencies]
+# Shared third-party dependencies (single source of versions).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+eframe = "0.29"
+
+# Internal crates.
+whiteboard-core = { path = "crates/whiteboard-core" }
+whiteboard-document = { path = "crates/whiteboard-document" }
+whiteboard-renderer = { path = "crates/whiteboard-renderer" }
+whiteboard-pdf = { path = "crates/whiteboard-pdf" }
+whiteboard-ml = { path = "crates/whiteboard-ml" }
+
+# Optimize dependencies even in debug builds for smooth interaction while developing.
+[profile.dev.package."*"]
+opt-level = 2

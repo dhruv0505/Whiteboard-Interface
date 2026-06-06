@@ -1,0 +1,10 @@
+[package]
+name = "whiteboard-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Stubbed ML support: recognition interfaces over raw stroke data (not yet implemented)."
+
+[dependencies]
+whiteboard-core = { workspace = true }

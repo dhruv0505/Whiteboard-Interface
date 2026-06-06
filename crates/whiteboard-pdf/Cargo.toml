@@ -1,0 +1,11 @@
+[package]
+name = "whiteboard-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Stubbed PDF support: loading/rendering/caching interfaces (not yet implemented)."
+
+[dependencies]
+whiteboard-core = { workspace = true }
+serde = { workspace = true }

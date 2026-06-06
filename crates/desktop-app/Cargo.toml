@@ -1,0 +1,20 @@
+[package]
+name = "desktop-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "egui/eframe desktop frontend — a thin client over the whiteboard engine."
+
+[[bin]]
+name = "whiteboard"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { workspace = true }
+whiteboard-core = { workspace = true }
+whiteboard-document = { workspace = true }
+whiteboard-renderer = { workspace = true }
+# Declared so PDF/ML seams compile alongside the app and are ready to wire in.
+whiteboard-pdf = { workspace = true }
+whiteboard-ml = { workspace = true }

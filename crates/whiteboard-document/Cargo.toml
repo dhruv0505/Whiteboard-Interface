@@ -1,0 +1,13 @@
+[package]
+name = "whiteboard-document"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GUI-independent document model: scene graph, engine, undo/redo commands, JSON persistence."
+
+[dependencies]
+whiteboard-core = { workspace = true }
+whiteboard-ml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
