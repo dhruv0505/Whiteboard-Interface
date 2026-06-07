@@ -12,12 +12,18 @@
 
 use whiteboard_core::stroke::Stroke;
 
+pub mod clusters;
+pub mod edit;
 pub mod equals;
+pub mod fraction;
 pub mod lines;
 #[cfg(feature = "mathpix")]
 pub mod mathpix;
 
+pub use clusters::{strokes_close, StrokeClusters};
+pub use edit::{edit_begins_append, edit_continues, EditConfig};
 pub use equals::{detect_equals, detect_equals_pair, ContentBox, EqualsConfig, EqualsMatch};
+pub use fraction::{fraction_members, is_fraction_bar, FractionConfig};
 pub use lines::{is_new_line, LineConfig};
 #[cfg(feature = "mathpix")]
 pub use mathpix::{recognize_strokes, MathpixCredentials, MathpixError, MathpixResult};

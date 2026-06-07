@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
 
 use eframe::egui;
 
@@ -19,13 +18,20 @@ use whiteboard_core::geometry::{Rect, Vec2, Viewport};
 use whiteboard_core::ids::NodeId;
 use whiteboard_core::input::{InputEvent, PointerButton, PointerDevice, PointerPhase};
 use whiteboard_core::tool::Tool;
-use whiteboard_document::engine::HANDLE_SCREEN_SIZE;
+use whiteboard_document::engine::{ERASER_RADIUS_RANGE, HANDLE_SCREEN_SIZE};
 use whiteboard_document::Engine;
 use whiteboard_ml::mathpix::MathpixCredentials;
 use whiteboard_renderer as renderer;
 
 /// Default file the Save/Load buttons read and write.
 const DOCUMENT_FILE: &str = "whiteboard_document.json";
+
+/// Single accent color used across the UI (indigo).
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x4F, 0x46, 0xE5);
+/// Hairline border / outline color.
+const BORDER: egui::Color32 = egui::Color32::from_rgb(0xD9, 0xDC, 0xE3);
+/// Toolbar / panel background.
+const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0xFB, 0xFB, 0xFC);
 
 /// Recognitions below this confidence (0..1) are discarded, not converted.
 const MIN_RECOGNITION_CONFIDENCE: f32 = 0.5;
@@ -68,8 +74,6 @@ pub struct WhiteboardApp {
     /// Rendered-math cache, keyed by LaTeX source. Entries are rebuilt only when
     /// the source changes and pruned when their expression disappears.
     math_cache: HashMap<String, MathRender>,
-    /// Monotonic clock origin, used to feed [`Engine::tick`].
-    start: Instant,
 }
 
 impl WhiteboardApp {
@@ -91,7 +95,6 @@ impl WhiteboardApp {
             recog_rx,
             recog_in_flight: 0,
             math_cache: HashMap::new(),
-            start: Instant::now(),
         }
     }
 }
@@ -106,12 +109,6 @@ impl eframe::App for WhiteboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keyboard_shortcuts(ctx);
         self.toolbar(ctx);
-        // Advance time-based deferrals (the line-break grace window).
-        self.engine.tick(self.start.elapsed().as_secs_f64());
-        if self.engine.has_pending_line_boxes() {
-            // Keep ticking so a deferred box resolves even without further input.
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
         self.pump_recognition(ctx);
         self.sync_math_cache(ctx);
         self.canvas(ctx);
@@ -176,97 +173,136 @@ impl WhiteboardApp {
 
     /// Top toolbar with all Phase-1 actions and the pen style controls.
     fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(self.engine.can_undo(), |ui| {
-                    if ui.button("⟲ Undo").clicked() {
-                        self.engine.undo();
+        let frame = egui::Frame::none()
+            .fill(PANEL_BG)
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0));
+        egui::TopBottomPanel::top("toolbar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+
+                    // History — compact icon buttons with tooltips.
+                    ui.add_enabled_ui(self.engine.can_undo(), |ui| {
+                        if ui.button("⟲").on_hover_text("Undo  (Ctrl+Z)").clicked() {
+                            self.engine.undo();
+                        }
+                    });
+                    ui.add_enabled_ui(self.engine.can_redo(), |ui| {
+                        if ui.button("⟳").on_hover_text("Redo  (Ctrl+Y)").clicked() {
+                            self.engine.redo();
+                        }
+                    });
+                    if ui.button("🗑").on_hover_text("Clear canvas").clicked() {
+                        self.engine.clear();
+                    }
+
+                    toolbar_divider(ui);
+
+                    // File.
+                    if ui.button("💾 Save").clicked() {
+                        self.save_document();
+                    }
+                    if ui.button("📂 Load").clicked() {
+                        self.load_document();
+                    }
+
+                    toolbar_divider(ui);
+
+                    // Tool / mode selector — segmented "pills".
+                    for (icon, label, key, tool) in [
+                        ("✏", "Pen", "P", Tool::Pen),
+                        ("🩹", "Eraser", "S", Tool::Eraser),
+                        ("🧽", "Area", "A", Tool::AreaEraser),
+                        ("⬚", "Lasso", "L", Tool::Lasso),
+                        ("🖐", "Hand", "H", Tool::Hand),
+                    ] {
+                        let selected = self.engine.tool() == tool;
+                        if ui
+                            .selectable_label(selected, format!("{icon}  {label}"))
+                            .on_hover_text(format!("{label}  ({key})"))
+                            .clicked()
+                        {
+                            self.engine.set_tool(tool);
+                        }
+                    }
+
+                    toolbar_divider(ui);
+
+                    let tool = self.engine.tool();
+
+                    // Color swatches — only meaningful for the pen.
+                    ui.add_enabled_ui(tool == Tool::Pen, |ui| {
+                        for (name, color) in [
+                            ("Black", Color::BLACK),
+                            ("Blue", Color::BLUE),
+                            ("Red", Color::RED),
+                            ("Green", Color::GREEN),
+                        ] {
+                            let selected = self.engine.style().color == color;
+                            if color_swatch(ui, to_color32(color), selected)
+                                .on_hover_text(name)
+                                .clicked()
+                            {
+                                self.engine.style_mut().color = color;
+                            }
+                        }
+                    });
+
+                    // Size slider — pen stroke width, or eraser radius for the
+                    // erasers. Each tool keeps its own value in its own field, so
+                    // switching tools restores that tool's last size. Value lives
+                    // in the tooltip to keep the strip tidy.
+                    let is_eraser = matches!(tool, Tool::Eraser | Tool::AreaEraser);
+                    let sizeable = tool == Tool::Pen || is_eraser;
+                    ui.add_enabled_ui(sizeable, |ui| {
+                        ui.add_space(6.0);
+                        if is_eraser {
+                            let mut radius = self.engine.eraser_radius();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut radius, ERASER_RADIUS_RANGE)
+                                        .step_by(1.0)
+                                        .show_value(false),
+                                )
+                                .on_hover_text(format!("Eraser size: {radius:.0} px"))
+                                .changed()
+                            {
+                                self.engine.set_eraser_radius(radius);
+                            }
+                        } else {
+                            let mut width = self.engine.style().width;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut width, 1.0..=24.0)
+                                        .step_by(0.5)
+                                        .show_value(false),
+                                )
+                                .on_hover_text(format!("Stroke width: {width:.1}"))
+                                .changed()
+                            {
+                                self.engine.style_mut().width = width;
+                            }
+                        }
+                    });
+
+                    toolbar_divider(ui);
+
+                    // Zoom readout + reset.
+                    let zoom = self.engine.camera().zoom;
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}%", zoom * 100.0)).weak(),
+                    );
+                    if ui.button("Reset").on_hover_text("Reset view").clicked() {
+                        self.engine.camera_mut().reset();
                     }
                 });
-                ui.add_enabled_ui(self.engine.can_redo(), |ui| {
-                    if ui.button("⟳ Redo").clicked() {
-                        self.engine.redo();
-                    }
-                });
-                if ui.button("🗑 Clear").clicked() {
-                    self.engine.clear();
-                }
 
-                ui.separator();
-
-                if ui.button("💾 Save").clicked() {
-                    self.save_document();
-                }
-                if ui.button("📂 Load").clicked() {
-                    self.load_document();
-                }
-
-                ui.separator();
-
-                // Tool / mode selector.
-                ui.label("Tool:");
-                for (name, tool) in [
-                    ("✏ Pen (P)", Tool::Pen),
-                    ("🩹 Eraser (S)", Tool::Eraser),
-                    ("🧽 Area Eraser (A)", Tool::AreaEraser),
-                    ("⬚ Lasso (L)", Tool::Lasso),
-                    ("🖐 Hand (H)", Tool::Hand),
-                ] {
-                    let selected = self.engine.tool() == tool;
-                    if ui.selectable_label(selected, name).clicked() {
-                        self.engine.set_tool(tool);
-                    }
-                }
-
-                ui.separator();
-
-                // Pen color swatches (only meaningful for the pen).
-                ui.add_enabled_ui(self.engine.tool() == Tool::Pen, |ui| {
-                    ui.label("Color:");
-                for (name, color) in [
-                    ("Black", Color::BLACK),
-                    ("Blue", Color::BLUE),
-                    ("Red", Color::RED),
-                    ("Green", Color::GREEN),
-                ] {
-                    let selected = self.engine.style().color == color;
-                    if ui
-                        .selectable_label(selected, name)
-                        .clicked()
-                    {
-                        self.engine.style_mut().color = color;
-                    }
-                }
-
-                ui.separator();
-
-                    // Pen width.
-                    ui.label("Width:");
-                    let mut width = self.engine.style().width;
-                    if ui
-                        .add(egui::Slider::new(&mut width, 1.0..=24.0).step_by(0.5))
-                        .changed()
-                    {
-                        self.engine.style_mut().width = width;
-                    }
-                });
-
-                ui.separator();
-
-                // Zoom readout + reset.
-                let zoom = self.engine.camera().zoom;
-                ui.label(format!("Zoom: {:.0}%", zoom * 100.0));
-                if ui.button("Reset view").clicked() {
-                    self.engine.camera_mut().reset();
+                if !self.status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&self.status).weak().size(12.0));
                 }
             });
-
-            if !self.status.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&self.status).weak());
-                });
-            }
-        });
     }
 
     /// The infinite-canvas drawing surface.
@@ -285,11 +321,20 @@ impl WhiteboardApp {
                 self.engine
                     .set_viewport(Viewport::new(rect.width(), rect.height()));
 
+                // The floating "revert edit" control (only while an edit is in
+                // progress). Pointer events over it must not draw on the canvas,
+                // so its rect is excluded from the canvas interaction below.
+                let revert_icon = self.edit_revert_icon_rect(origin);
+                let over_icon = match (revert_icon, ctx.input(|i| i.pointer.interact_pos())) {
+                    (Some(r), Some(p)) => r.contains(p),
+                    _ => false,
+                };
+
                 // Translate egui input into device-neutral engine events.
                 // A press only *starts* a canvas interaction when the pointer is
                 // over the canvas, so clicking toolbar widgets can't begin a
                 // stroke/pan; an in-progress drag still finishes if it strays.
-                self.forward_input(ctx, origin, response.contains_pointer());
+                self.forward_input(ctx, origin, response.contains_pointer() && !over_icon);
 
                 // Draw: background, grid, committed strokes, in-progress stroke.
                 painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
@@ -300,8 +345,13 @@ impl WhiteboardApp {
                 self.draw_selection_overlay(&painter, origin);
                 self.draw_tool_cursor(ctx, &response, &painter);
 
-                // Keep animating while interacting or scrolling.
-                if response.dragged() || response.hovered() {
+                // The revert control sits on top and handles its own click.
+                if let Some(r) = revert_icon {
+                    self.draw_revert_icon(ctx, &painter, r);
+                }
+
+                // Keep animating while interacting, scrolling, or editing.
+                if response.dragged() || response.hovered() || revert_icon.is_some() {
                     ctx.request_repaint();
                 }
             });
@@ -420,18 +470,18 @@ impl WhiteboardApp {
             self.engine.handle_input(event);
         }
 
-        // Plain scroll → vertical pan (outside the closure so we can borrow engine).
+        // Plain scroll → pan (outside the closure so we can borrow engine).
         let (scroll, ctrl, over) = ctx.input(|i| {
             (
-                i.raw_scroll_delta.y,
+                i.raw_scroll_delta,
                 i.modifiers.ctrl || i.modifiers.mac_cmd,
                 over_canvas,
             )
         });
-        if scroll != 0.0 && over && !ctrl {
+        if scroll != egui::Vec2::ZERO && over && !ctrl {
             self.engine
                 .camera_mut()
-                .pan_by_screen(Vec2::new(0.0, scroll * 3.0));
+                .pan_by_screen(Vec2::new(scroll.x * 3.0, scroll.y * 3.0));
         }
     }
 
@@ -484,6 +534,51 @@ impl WhiteboardApp {
                 fill,
                 egui::Stroke::new(1.5, color),
             );
+        }
+    }
+
+    /// Screen rect of the floating "revert edit" control, or `None` when no edit
+    /// is in progress. Anchored just outside the top-right corner of the box.
+    fn edit_revert_icon_rect(&self, origin: egui::Pos2) -> Option<egui::Rect> {
+        let bounds = self.engine.editing_bounds()?;
+        let camera = self.engine.camera();
+        let viewport = self.engine.viewport();
+        let corner = camera.world_to_screen(Vec2::new(bounds.max.x, bounds.min.y), viewport);
+        let center = to_pos(corner, origin) + egui::vec2(16.0, -16.0);
+        Some(egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0)))
+    }
+
+    /// Draw the revert control and, on click, abort the in-progress edit —
+    /// discarding the edit strokes and restoring the previous recognized result.
+    fn draw_revert_icon(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect) {
+        let hovered = ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| rect.contains(p));
+        let radius = rect.width() * 0.5;
+        let bg = if hovered {
+            egui::Color32::from_rgb(225, 90, 90)
+        } else {
+            egui::Color32::from_rgb(205, 70, 70)
+        };
+        painter.circle_filled(rect.center(), radius, bg);
+        painter.circle_stroke(
+            rect.center(),
+            radius,
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "⟲",
+            egui::FontId::proportional(18.0),
+            egui::Color32::WHITE,
+        );
+        if hovered {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+                self.engine.revert_edit_session();
+                self.status = "Reverted edit".to_string();
+            }
         }
     }
 
@@ -702,6 +797,111 @@ impl WhiteboardApp {
             Err(e) => self.status = format!("Load failed: {e}"),
         }
     }
+}
+
+/// Install a flat, modern light theme: soft rounding, a single indigo accent,
+/// generous spacing, and no gradients or beveled widgets.
+pub fn configure_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+
+    // Palette.
+    let surface = egui::Color32::from_rgb(0xF1, 0xF2, 0xF5); // resting button
+    let surface_hi = egui::Color32::from_rgb(0xE7, 0xE9, 0xEE); // hover
+    let surface_act = egui::Color32::from_rgb(0xDC, 0xDF, 0xE7); // pressed
+    let text = egui::Color32::from_rgb(0x23, 0x28, 0x33);
+    let text_weak = egui::Color32::from_rgb(0x7C, 0x83, 0x92);
+    let rounding = egui::Rounding::same(8.0);
+
+    let v = &mut style.visuals;
+    v.dark_mode = false;
+    v.panel_fill = PANEL_BG;
+    v.window_fill = egui::Color32::WHITE;
+    v.extreme_bg_color = surface;
+    v.faint_bg_color = surface;
+    v.window_rounding = rounding;
+    v.menu_rounding = rounding;
+    v.window_stroke = egui::Stroke::new(1.0, BORDER);
+
+    // Accent: solid fill for selected items, white text on top.
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.hyperlink_color = ACCENT;
+
+    let style_widget = |w: &mut egui::style::WidgetVisuals,
+                        fill: egui::Color32,
+                        fg: egui::Color32| {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = egui::Stroke::NONE;
+        w.fg_stroke = egui::Stroke::new(1.0, fg);
+        w.rounding = rounding;
+        w.expansion = 0.0;
+    };
+
+    let w = &mut v.widgets;
+    // Labels, separators, the panel hairline.
+    style_widget(&mut w.noninteractive, PANEL_BG, text);
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    // Buttons at rest / hover / pressed / selected-open.
+    style_widget(&mut w.inactive, surface, text);
+    style_widget(&mut w.hovered, surface_hi, text);
+    style_widget(&mut w.active, surface_act, text);
+    style_widget(&mut w.open, surface_hi, text);
+
+    // Roomy, modern spacing.
+    let s = &mut style.spacing;
+    s.item_spacing = egui::vec2(8.0, 8.0);
+    s.button_padding = egui::vec2(11.0, 6.0);
+    s.interact_size.y = 30.0;
+    s.menu_margin = egui::Margin::same(6.0);
+
+    // Slightly larger, more legible body text.
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(14.5),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(14.5),
+    );
+
+    // Mute the default weak text toward our secondary color.
+    style.visuals.widgets.noninteractive.fg_stroke.color = text;
+    let _ = text_weak; // weak text derives from fg_stroke via `.weak()`
+
+    ctx.set_style(style);
+}
+
+/// A subtle vertical divider with breathing room on both sides.
+fn toolbar_divider(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+
+/// A clickable rounded color swatch. Selected swatches get a white gap + accent
+/// ring (so the highlight reads on any swatch color); hover shows a thin accent.
+fn color_swatch(ui: &mut egui::Ui, fill: egui::Color32, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+    let rounding = egui::Rounding::same(7.0);
+    let painter = ui.painter();
+    painter.rect_filled(rect, rounding, fill);
+    if selected {
+        painter.rect_stroke(
+            rect.shrink(1.5),
+            egui::Rounding::same(6.0),
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+        painter.rect_stroke(rect, rounding, egui::Stroke::new(2.0, ACCENT));
+    } else {
+        let stroke = if response.hovered() {
+            egui::Stroke::new(1.5, ACCENT)
+        } else {
+            egui::Stroke::new(1.0, BORDER)
+        };
+        painter.rect_stroke(rect, rounding, stroke);
+    }
+    response
 }
 
 /// Emit Begin/Update/End events for one egui button as a neutral engine button.

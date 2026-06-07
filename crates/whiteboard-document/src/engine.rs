@@ -7,13 +7,19 @@
 //! resulting state — keeping all interaction logic out of the UI layer.
 
 use whiteboard_core::camera::Camera;
+use whiteboard_core::color::Color;
 use whiteboard_core::geometry::{Rect, Vec2, Viewport};
 use whiteboard_core::history::History;
 use whiteboard_core::ids::NodeId;
 use whiteboard_core::input::{InputEvent, PointerButton, PointerEvent, PointerPhase};
 use whiteboard_core::stroke::{Stroke, StrokePoint, StrokeStyle};
 use whiteboard_core::tool::Tool;
-use whiteboard_ml::{detect_equals_pair, is_new_line, ContentBox, EqualsConfig, LineConfig};
+use std::collections::HashSet;
+
+use whiteboard_ml::{
+    detect_equals_pair, edit_begins_append, edit_continues, is_new_line, strokes_close, ContentBox,
+    EditConfig, EqualsConfig, FractionConfig, LineConfig, StrokeClusters,
+};
 
 use crate::command::{DocumentCommand, RemovedNode};
 use crate::document::Document;
@@ -32,9 +38,13 @@ const ZOOM_SENSITIVITY: f32 = 0.02;
 /// resistance).
 const PAN_SENSITIVITY: f32 = 2.0;
 
-/// Eraser hit radius in **screen pixels**; converted to world units per zoom so
-/// the eraser feels the same size at every zoom level.
+/// Default eraser hit radius in **screen pixels**; converted to world units per
+/// zoom so the eraser feels the same size at every zoom level. Used as the
+/// starting value for the engine's adjustable [`Engine::eraser_radius`].
 pub const ERASER_SCREEN_RADIUS: f32 = 12.0;
+
+/// Bounds (screen pixels) the adjustable eraser radius is clamped to.
+pub const ERASER_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 2.0..=40.0;
 
 /// Side length, in **screen pixels**, of a selection's corner resize handle.
 pub const HANDLE_SCREEN_SIZE: f32 = 10.0;
@@ -59,22 +69,26 @@ impl RecognitionJob {
     }
 }
 
-/// Seconds a line-break content box is held back before being committed, so the
-/// writer can fill content between the lines and cancel a false line break.
-pub const LINE_BOX_DELAY_SECS: f64 = 3.0;
+/// Cluster connection distance as a multiple of stroke height: two strokes join
+/// the same cluster when the gap between their bounding boxes is within this
+/// many stroke-heights. Kept fairly tight so a stroke drawn even a little way
+/// off forms its own cluster.
+const CLUSTER_CONNECT_FACTOR: f32 = 1.2;
 
-/// A line-break content box awaiting confirmation. If, once
-/// [`LINE_BOX_DELAY_SECS`] elapses, any stroke sits vertically in the gap
-/// between the two lines, the box is dropped instead of created.
+/// The most recently boxed line, kept under watch until the next line break.
+///
+/// A line break boxes (and converts) the completed line *immediately*. We keep
+/// this record so that, if a horizontal divider is later drawn in the gap
+/// between this line and the new one, the conversion can be reverted — the box
+/// removed and the original handwriting restored.
 #[derive(Clone, Debug)]
-struct PendingLineBox {
+struct WatchedLineBox {
     bounds: Rect,
+    /// The original strokes of the line, for restoring on revert.
     strokes: Vec<Stroke>,
     /// Vertical gap (world Y) to watch: completed line's bottom..new line's top.
     gap_lo: f32,
     gap_hi: f32,
-    /// Monotonic deadline (seconds); set lazily on the first poll.
-    deadline: Option<f64>,
 }
 
 /// A recognized expression: the box it occupied, the LaTeX it became, and a
@@ -88,6 +102,48 @@ pub struct RecognizedExpr {
     pub latex: String,
     /// Rendered SVG of the math (resolution-independent); empty if none.
     pub svg: String,
+    /// Snapshot of the original handwriting strokes this expression was
+    /// recognized from. Retained so the expression can later be **edited**:
+    /// drawing over or next to its box restores these strokes and re-recognizes
+    /// them together with the new ones (see [`Engine::handle_edit_session`]).
+    pub strokes: Vec<Stroke>,
+}
+
+/// An in-progress edit of an already-recognized expression.
+///
+/// Entered when a freshly drawn stroke intersects (or sits very close to) a
+/// [`RecognizedExpr`]'s box. The expression's typeset rendering is removed, its
+/// original handwriting restored to the scene, and strokes accumulate into
+/// `member_ids` until a stroke fails the continue test — at which point the set
+/// is sent back to recognition. `bounds` grows as strokes join, so each new
+/// stroke is tested against the *current* extent.
+#[derive(Clone, Debug)]
+struct EditSession {
+    /// The previous recognition result, kept so a low-confidence re-recognition
+    /// can revert to it.
+    old: RecognizedExpr,
+    /// All strokes currently in the edit set (restored originals + new strokes),
+    /// by id. They live in the scene; order is taken from the scene at submit.
+    member_ids: Vec<NodeId>,
+    /// The subset of `member_ids` that came from `old` (restored handwriting).
+    /// On a revert these are removed (the old typeset stands in for them) while
+    /// the newly drawn strokes are kept.
+    original_ids: Vec<NodeId>,
+    /// Running union of the member strokes' bounds — the growing edit box.
+    bounds: Rect,
+}
+
+/// An edit that has been submitted for re-recognition, awaiting its result.
+///
+/// Keyed by `submit_bounds` (the box handed to the recognizer) so the async
+/// result can be routed to edit semantics: apply on success, revert on low
+/// confidence. Mirrors how pending content boxes are matched by bounds.
+#[derive(Clone, Debug)]
+struct PendingEdit {
+    submit_bounds: Rect,
+    old: RecognizedExpr,
+    member_ids: Vec<NodeId>,
+    original_ids: Vec<NodeId>,
 }
 
 /// The current pointer-driven interaction.
@@ -122,6 +178,10 @@ pub struct Engine {
     camera: Camera,
     viewport: Viewport,
     style: StrokeStyle,
+    /// Eraser hit radius in **screen pixels**, adjustable from the toolbar. Kept
+    /// separate from the pen's [`StrokeStyle::width`] so each tool remembers its
+    /// own size across tool switches.
+    eraser_radius: f32,
     tool: Tool,
     interaction: Interaction,
     /// Ids of the currently lasso-selected nodes (empty = no selection).
@@ -151,9 +211,18 @@ pub struct Engine {
     pending_recognitions: Vec<RecognitionJob>,
     /// Completed recognitions, drawn as LaTeX in place of the original strokes.
     recognized: Vec<RecognizedExpr>,
-    /// Line-break boxes held back pending the [`LINE_BOX_DELAY_SECS`] grace
-    /// window (see [`PendingLineBox`]).
-    pending_line_boxes: Vec<PendingLineBox>,
+    /// The most recently boxed line, watched for a later divider (see
+    /// [`WatchedLineBox`]). Replaced on each line break, cleared on revert.
+    watched_line_box: Option<WatchedLineBox>,
+    /// Spatial union-find over strokes. A far-away stroke forms its own cluster
+    /// and drops out of the tracked box; a bridging stroke reconnects them.
+    clusters: StrokeClusters,
+    /// The active edit of a recognized expression, if any (see [`EditSession`]).
+    /// While set, normal equals/line detection is suspended.
+    edit_session: Option<EditSession>,
+    /// Edits submitted for re-recognition, awaiting their async result. Matched
+    /// by bounds, like `content_boxes`.
+    pending_edits: Vec<PendingEdit>,
 }
 
 impl Engine {
@@ -165,6 +234,7 @@ impl Engine {
             camera: Camera::default(),
             viewport: Viewport::default(),
             style: StrokeStyle::default(),
+            eraser_radius: ERASER_SCREEN_RADIUS,
             tool: Tool::default(),
             interaction: Interaction::Idle,
             selection: Vec::new(),
@@ -176,7 +246,10 @@ impl Engine {
             current_line_y: None,
             pending_recognitions: Vec::new(),
             recognized: Vec::new(),
-            pending_line_boxes: Vec::new(),
+            watched_line_box: None,
+            clusters: StrokeClusters::new(),
+            edit_session: None,
+            pending_edits: Vec::new(),
         }
     }
 
@@ -240,7 +313,17 @@ impl Engine {
 
     /// Eraser hit radius in world units at the current zoom (for cursor preview).
     pub fn eraser_world_radius(&self) -> f32 {
-        ERASER_SCREEN_RADIUS / self.camera.zoom
+        self.eraser_radius / self.camera.zoom
+    }
+
+    /// The adjustable eraser radius, in **screen pixels**.
+    pub fn eraser_radius(&self) -> f32 {
+        self.eraser_radius
+    }
+
+    /// Set the eraser radius (screen pixels), clamped to [`ERASER_RADIUS_RANGE`].
+    pub fn set_eraser_radius(&mut self, radius: f32) {
+        self.eraser_radius = radius.clamp(*ERASER_RADIUS_RANGE.start(), *ERASER_RADIUS_RANGE.end());
     }
 
     /// The in-progress partial-eraser path (world centers) and radius, if any.
@@ -702,43 +785,65 @@ impl Engine {
             return false;
         };
 
+        // An equals sign has nothing between its two bars: reject if any other
+        // stroke sits vertically in the gap between them and overlaps them in x
+        // (e.g. the body of a fraction or a digit drawn between).
+        if let (Some(ba), Some(bb)) = (strokes[n - 2].bounds(), strokes[n - 1].bounds()) {
+            let (top, bottom) = if ba.max.y <= bb.max.y { (ba, bb) } else { (bb, ba) };
+            let gap_lo = top.max.y;
+            let gap_hi = bottom.min.y;
+            let x_lo = ba.min.x.min(bb.min.x);
+            let x_hi = ba.max.x.max(bb.max.x);
+            let between = strokes[..n - 2].iter().any(|s| {
+                s.bounds().is_some_and(|sb| {
+                    let cy = (sb.min.y + sb.max.y) * 0.5;
+                    let cx = (sb.min.x + sb.max.x) * 0.5;
+                    cy > gap_lo && cy < gap_hi && cx > x_lo && cx < x_hi
+                })
+            });
+            if between {
+                return false;
+            }
+        }
+
         // Vertical midpoint of the equals sign used as the left/right divider.
         let split_x = (eq_match.bounds.min.x + eq_match.bounds.max.x) * 0.5;
+
+        // Capture the two bars' geometry now (while the borrow is live) so we can
+        // straighten them into clean rules after the box bookkeeping below.
+        let bar_a = (strokes[n - 2].id, strokes[n - 2].bounds());
+        let bar_b = (strokes[n - 1].id, strokes[n - 1].bounds());
 
         let group_end = n - 2;
         let boxes_start = self.content_boxes.len();
         if group_end > self.group_start {
-            let mut left: Option<Rect> = None;
-            let mut right: Option<Rect> = None;
-            let mut left_strokes: Vec<Stroke> = Vec::new();
-            let mut right_strokes: Vec<Stroke> = Vec::new();
-
+            // Split the operands by side of the equals sign.
+            let mut left: Vec<&Stroke> = Vec::new();
+            let mut right: Vec<&Stroke> = Vec::new();
             for s in &strokes[self.group_start..group_end] {
                 if let Some(b) = s.bounds() {
-                    let center_x = (b.min.x + b.max.x) * 0.5;
-                    let (acc, bucket) = if center_x < split_x {
-                        (&mut left, &mut left_strokes)
+                    if (b.min.x + b.max.x) * 0.5 < split_x {
+                        left.push(*s);
                     } else {
-                        (&mut right, &mut right_strokes)
-                    };
-                    *acc = Some(match *acc {
-                        Some(prev) => Rect {
-                            min: prev.min.min(b.min),
-                            max: prev.max.max(b.max),
-                        },
-                        None => b,
-                    });
-                    bucket.push((*s).clone());
+                        right.push(*s);
+                    }
                 }
             }
-
-            if let Some(bounds) = left {
-                self.push_content_box(bounds, left_strokes);
+            // Each side keeps only the cluster of the stroke nearest the equals,
+            // so a far old cluster on that side is excluded (scrapped but kept).
+            let left_box = cluster_side_box(&mut self.clusters, &left, true);
+            let right_box = cluster_side_box(&mut self.clusters, &right, false);
+            if let Some((bounds, strokes)) = left_box {
+                self.push_content_box(bounds, strokes);
             }
-            if let Some(bounds) = right {
-                self.push_content_box(bounds, right_strokes);
+            if let Some((bounds, strokes)) = right_box {
+                self.push_content_box(bounds, strokes);
             }
         }
+
+        // Clean up the handwritten bars into straight, equal-length black rules
+        // matching the typeset look of the rendered LaTeX.
+        self.straighten_equals_bars(bar_a, bar_b);
 
         let prev_group_start = self.group_start;
         self.group_start = n;
@@ -765,6 +870,37 @@ impl Engine {
             .push(RecognitionJob { bounds, strokes });
     }
 
+    /// Replace the two detected equals-sign strokes (given as `(id, bounds)`)
+    /// with clean horizontal rules: both span the bars' combined x-range, each
+    /// sits at its bar's center y, and they share a black color and a rule
+    /// thickness proportional to the gap — matching the typeset LaTeX rendering.
+    fn straighten_equals_bars(
+        &mut self,
+        bar_a: (NodeId, Option<Rect>),
+        bar_b: (NodeId, Option<Rect>),
+    ) {
+        let (Some(ba), Some(bb)) = (bar_a.1, bar_b.1) else {
+            return;
+        };
+        let x_lo = ba.min.x.min(bb.min.x);
+        let x_hi = ba.max.x.max(bb.max.x);
+        let y_a = (ba.min.y + ba.max.y) * 0.5;
+        let y_b = (bb.min.y + bb.max.y) * 0.5;
+        // Rule weight scales with the gap between the bars (clamped to stay visible).
+        let width = ((y_a - y_b).abs() * 0.18).max(1.5);
+
+        for (id, y) in [(bar_a.0, y_a), (bar_b.0, y_b)] {
+            if let Some(s) = self.document.scene.stroke_mut(id) {
+                s.points = vec![
+                    StrokePoint::new(Vec2::new(x_lo, y)),
+                    StrokePoint::new(Vec2::new(x_hi, y)),
+                ];
+                s.width = width;
+                s.color = Color::BLACK;
+            }
+        }
+    }
+
     /// Drain the queued recognition jobs. The frontend calls this each frame and
     /// runs recognition off the hot path, then reports results back via
     /// [`Engine::apply_recognition`].
@@ -775,6 +911,12 @@ impl Engine {
     /// Completed recognitions, for the frontend to draw as LaTeX.
     pub fn recognized(&self) -> &[RecognizedExpr] {
         &self.recognized
+    }
+
+    /// World-space bounds of the expression currently being edited, if any. The
+    /// frontend uses this to anchor the floating "revert" control.
+    pub fn editing_bounds(&self) -> Option<Rect> {
+        self.edit_session.as_ref().map(|s| s.bounds)
     }
 
     /// Apply a recognition result: remove the recognized strokes from the scene,
@@ -791,6 +933,31 @@ impl Engine {
         latex: String,
         svg: String,
     ) {
+        // An edit re-recognition: apply with edit semantics (retain strokes for
+        // further editing, no content-box position assumptions).
+        if let Some(pos) = self.pending_edits.iter().position(|e| e.submit_bounds == bounds) {
+            let edit = self.pending_edits.remove(pos);
+            self.apply_edit_success(edit, latex, svg);
+            return;
+        }
+
+        // Ignore stale results: if the box was revoked/reverted while the
+        // recognition was in flight, its content box no longer exists.
+        let Some(pos) = self.content_boxes.iter().position(|c| c.bounds == bounds) else {
+            return;
+        };
+
+        // Snapshot the strokes before removing them so the recognized expression
+        // can be edited (and re-recognized) later.
+        let ids: HashSet<NodeId> = stroke_ids.iter().copied().collect();
+        let strokes: Vec<Stroke> = self
+            .document
+            .scene
+            .strokes()
+            .filter(|s| ids.contains(&s.id))
+            .cloned()
+            .collect();
+
         let mut removed = 0usize;
         for &id in stroke_ids {
             if self.document.scene.remove_node(id).is_some() {
@@ -798,10 +965,8 @@ impl Engine {
             }
         }
 
-        // Drop the content box that framed these strokes (matched by bounds).
-        if let Some(pos) = self.content_boxes.iter().position(|c| c.bounds == bounds) {
-            self.content_boxes.remove(pos);
-        }
+        // Drop the content box that framed these strokes.
+        self.content_boxes.remove(pos);
 
         // Removed strokes all preceded the current group/line cursors, so shift
         // those indices down by however many were actually removed.
@@ -813,6 +978,7 @@ impl Engine {
                 bounds,
                 latex,
                 svg,
+                strokes,
             });
         }
     }
@@ -821,6 +987,13 @@ impl Engine {
     /// the strokes but leave the handwriting untouched. Used when recognition
     /// confidence is too low to trust.
     pub fn dismiss_recognition(&mut self, bounds: Rect) {
+        // A low-confidence edit re-recognition reverts to the prior result rather
+        // than simply dropping the box.
+        if let Some(pos) = self.pending_edits.iter().position(|e| e.submit_bounds == bounds) {
+            let edit = self.pending_edits.remove(pos);
+            self.revert_edit(edit);
+            return;
+        }
         if let Some(pos) = self.content_boxes.iter().position(|c| c.bounds == bounds) {
             self.content_boxes.remove(pos);
         }
@@ -832,11 +1005,20 @@ impl Engine {
     /// them never looks like a line break. Only when no pair is found does line
     /// detection run.
     fn run_detectors(&mut self) {
+        self.update_clusters();
+        // Editing a previously recognized expression takes precedence: if the
+        // latest stroke starts, extends, or ends an edit, it's fully consumed
+        // here and normal equals/line detection is skipped for it.
+        if self.handle_edit_session() {
+            return;
+        }
         let matched = self.detect_equals_on_commit();
         if matched {
             let n = self.document.scene.strokes().count();
             self.line_start = n;
             self.current_line_y = None;
+            // An equals settles the current line context.
+            self.watched_line_box = None;
         } else {
             // Check if this stroke lands between the most recent equals bars.
             // If so, the user is writing inside the `=` (e.g. ≠ scratch-out),
@@ -844,6 +1026,9 @@ impl Engine {
             self.maybe_revoke_equals_boxes();
             self.check_line_on_commit();
         }
+        // After any commit, a divider drawn in the watched gap reverts the
+        // optimistic conversion of the most recent line.
+        self.maybe_revert_watched_line();
     }
 
     /// If the latest stroke's center x falls within the preceding equals sign's
@@ -879,110 +1064,425 @@ impl Engine {
     }
 
     /// Called after every stroke commit. Compares the new stroke's Y range
-    /// against the running current-line Y band. When a significant downward
-    /// gap is detected, boxes the completed line's strokes and starts a new band.
+    /// against the running current-line Y band. On a line break it boxes (and
+    /// converts) the completed line **immediately**, and records it as the
+    /// watched line so a later divider in the gap can revert it.
     fn check_line_on_commit(&mut self) {
+        // Decide what (if anything) to box, mutating only individual fields while
+        // the immutable scene borrow is held; the actual box push happens after.
+        let new_box: Option<(Rect, Vec<Stroke>, f32, f32)>;
+        {
+            let strokes: Vec<&whiteboard_core::stroke::Stroke> =
+                self.document.scene.strokes().collect();
+            let n = strokes.len();
+            if n == 0 {
+                return;
+            }
+            let latest = strokes[n - 1];
+            let Some(lb) = latest.bounds() else { return };
+
+            if let Some((line_y_min, line_y_max)) = self.current_line_y {
+                if is_new_line(latest, line_y_min, line_y_max, &LineConfig::default()) {
+                    // Seal the previous line — box strokes from line_start..n-1,
+                    // but only those in the same spatial cluster as the line's
+                    // last stroke (far, disconnected strokes are scrapped).
+                    let mut staged: Option<(Rect, Vec<Stroke>)> = None;
+                    if n - 1 > self.line_start {
+                        let anchor_root = self.clusters.find(strokes[n - 2].id);
+                        let mut bounds: Option<Rect> = None;
+                        let mut line_strokes: Vec<Stroke> = Vec::new();
+                        for s in &strokes[self.line_start..n - 1] {
+                            if self.clusters.find(s.id) != anchor_root {
+                                continue;
+                            }
+                            if let Some(b) = s.bounds() {
+                                bounds = Some(match bounds {
+                                    Some(acc) => Rect {
+                                        min: acc.min.min(b.min),
+                                        max: acc.max.max(b.max),
+                                    },
+                                    None => b,
+                                });
+                                line_strokes.push((*s).clone());
+                            }
+                        }
+                        staged = bounds.map(|b| (b, line_strokes));
+                    }
+                    self.line_start = n - 1;
+                    // Advance group_start too so the next equals content box
+                    // only covers strokes since this line break.
+                    self.group_start = self.line_start;
+                    self.current_line_y = Some((lb.min.y, lb.max.y));
+                    new_box = staged.map(|(b, s)| (b, s, line_y_max, lb.min.y));
+                } else {
+                    // Extend the current line's Y band.
+                    self.current_line_y =
+                        Some((line_y_min.min(lb.min.y), line_y_max.max(lb.max.y)));
+                    new_box = None;
+                }
+            } else {
+                self.current_line_y = Some((lb.min.y, lb.max.y));
+                new_box = None;
+            }
+        }
+
+        if let Some((bounds, line_strokes, gap_lo, gap_hi)) = new_box {
+            // Optimistically box + convert now; watch the gap until the next line
+            // break. Keep a copy of the strokes so the conversion can be reverted.
+            self.watched_line_box = Some(WatchedLineBox {
+                bounds,
+                strokes: line_strokes.clone(),
+                gap_lo,
+                gap_hi,
+            });
+            self.push_content_box(bounds, line_strokes);
+        }
+    }
+
+    /// If a horizontal divider now sits in the watched line's gap (intersecting
+    /// it horizontally), revert that line's optimistic conversion: remove its
+    /// box / pending recognition / recognized LaTeX and restore the original
+    /// handwriting to the scene.
+    fn maybe_revert_watched_line(&mut self) {
+        let Some(w) = self.watched_line_box.as_ref() else {
+            return;
+        };
+        let (gap_lo, gap_hi, wbounds) = (w.gap_lo, w.gap_hi, w.bounds);
+        let cfg = FractionConfig::default();
+        let divider = self.document.scene.strokes().any(|s| {
+            s.bounds().is_some_and(|b| {
+                let cy = (b.min.y + b.max.y) * 0.5;
+                if cy <= gap_lo || cy >= gap_hi {
+                    return false;
+                }
+                if !is_horizontal_divider(s, &cfg) {
+                    return false;
+                }
+                let overlap =
+                    (b.max.x.min(wbounds.max.x) - b.min.x.max(wbounds.min.x)).max(0.0);
+                overlap >= cfg.min_x_overlap_ratio * b.width().min(wbounds.width()).max(1.0)
+            })
+        });
+        if divider {
+            self.revert_watched_line();
+        }
+    }
+
+    /// Undo the watched line's conversion (see [`Self::maybe_revert_watched_line`]).
+    fn revert_watched_line(&mut self) {
+        let Some(w) = self.watched_line_box.take() else {
+            return;
+        };
+        let bounds = w.bounds;
+
+        // Drop this line's outputs: pending box, queued job, and rendered LaTeX.
+        self.content_boxes.retain(|c| c.bounds != bounds);
+        self.pending_recognitions.retain(|j| j.bounds != bounds);
+        self.recognized.retain(|r| r.bounds != bounds);
+
+        // Restore any strokes recognition already removed, re-inserting them just
+        // before the current line so the line region stays contiguous.
+        let present: HashSet<NodeId> = self.document.scene.strokes().map(|s| s.id).collect();
+        let mut insert_at = self.line_start.min(self.document.scene.len());
+        for s in &w.strokes {
+            if !present.contains(&s.id) {
+                self.document
+                    .scene
+                    .insert_node(insert_at, SceneNode::from_stroke(s.clone()));
+                insert_at += 1;
+            }
+        }
+
+        // The reverted strokes rejoin the current region: move the cursors back
+        // to where they start and re-establish the line band over the region.
+        let ids: HashSet<NodeId> = w.strokes.iter().map(|s| s.id).collect();
+        let start = self
+            .document
+            .scene
+            .strokes()
+            .position(|s| ids.contains(&s.id))
+            .unwrap_or(self.line_start);
+        self.group_start = start;
+        self.line_start = start;
+        self.pending_equals_x = None;
+
+        let mut band: Option<(f32, f32)> = None;
+        for s in self.document.scene.strokes().skip(start) {
+            if let Some(b) = s.bounds() {
+                band = Some(match band {
+                    Some((lo, hi)) => (lo.min(b.min.y), hi.max(b.max.y)),
+                    None => (b.min.y, b.max.y),
+                });
+            }
+        }
+        self.current_line_y = band;
+    }
+
+    /// Add the most recent stroke to the spatial cluster DSU, unioning it with
+    /// every existing stroke it sits close to. A stroke far from all others stays
+    /// a singleton — dropping out of the tracked box — until a bridging stroke
+    /// later connects it.
+    fn update_clusters(&mut self) {
         let strokes: Vec<&whiteboard_core::stroke::Stroke> =
             self.document.scene.strokes().collect();
-        let n = strokes.len();
-        if n == 0 {
-            return;
-        }
-        let latest = strokes[n - 1];
-        let Some(lb) = latest.bounds() else { return };
-
-        if let Some((line_y_min, line_y_max)) = self.current_line_y {
-            if is_new_line(latest, line_y_min, line_y_max, &LineConfig::default()) {
-                // Seal the previous line — box strokes from line_start..n-1.
-                if n - 1 > self.line_start {
-                    let mut bounds: Option<Rect> = None;
-                    let mut line_strokes: Vec<Stroke> = Vec::new();
-                    for s in &strokes[self.line_start..n - 1] {
-                        if let Some(b) = s.bounds() {
-                            bounds = Some(match bounds {
-                                Some(acc) => Rect {
-                                    min: acc.min.min(b.min),
-                                    max: acc.max.max(b.max),
-                                },
-                                None => b,
-                            });
-                            line_strokes.push((*s).clone());
-                        }
-                    }
-                    if let Some(bounds) = bounds {
-                        // Defer the box: the writer might still fill content
-                        // *between* the two lines (e.g. a fraction), which would
-                        // make this a false line break. The vertical gap to watch
-                        // is between the completed line's bottom and the new
-                        // line's top.
-                        self.pending_line_boxes.push(PendingLineBox {
-                            bounds,
-                            strokes: line_strokes,
-                            gap_lo: line_y_max,
-                            gap_hi: lb.min.y,
-                            deadline: None,
-                        });
-                    }
-                }
-                self.line_start = n - 1;
-                // Advance group_start too so the next equals content box
-                // only covers strokes since this line break, not before it.
-                self.group_start = self.line_start;
-                self.current_line_y = Some((lb.min.y, lb.max.y));
-            } else {
-                // Extend the current line's Y band.
-                self.current_line_y =
-                    Some((line_y_min.min(lb.min.y), line_y_max.max(lb.max.y)));
-            }
-        } else {
-            self.current_line_y = Some((lb.min.y, lb.max.y));
+        let Some(latest) = strokes.last() else { return };
+        let latest_id = latest.id;
+        // Collect close neighbors first, then union (disjoint from the borrow).
+        let neighbors: Vec<NodeId> = strokes[..strokes.len() - 1]
+            .iter()
+            .filter(|s| strokes_close(latest, s, CLUSTER_CONNECT_FACTOR))
+            .map(|s| s.id)
+            .collect();
+        self.clusters.add(latest_id);
+        for id in neighbors {
+            self.clusters.union(latest_id, id);
         }
     }
 
-    /// Advance time-based deferrals. Frontends call this each frame with a
-    /// monotonic clock in seconds (e.g. seconds since app start).
+    // --- Editing a recognized expression -----------------------------------
+
+    /// Drive editing of an already-recognized expression from the latest stroke.
     ///
-    /// For each deferred line-break box whose grace window has elapsed, the box
-    /// is created only if no stroke now occupies the vertical gap between the two
-    /// lines; otherwise it's dropped (the line break was a false positive — the
-    /// writer filled the space between, e.g. with a fraction).
-    pub fn tick(&mut self, now_secs: f64) {
-        if self.pending_line_boxes.is_empty() {
+    /// Returns `true` if the stroke was consumed by the edit machinery (so the
+    /// caller skips normal detection). Handles three cases:
+    /// * an active session whose box the stroke **continues** → add it to the set;
+    /// * an active session the stroke **leaves** → submit the set for
+    ///   re-recognition, and treat the stroke as the start of fresh writing;
+    /// * no session, but the stroke **begins** one (intersects a recognized box,
+    ///   or sits very close beside it) → enter an edit session.
+    fn handle_edit_session(&mut self) -> bool {
+        // Bounds + id of the just-committed stroke (drop the scene borrow after).
+        let (latest_id, sb) = match self.document.scene.strokes().last() {
+            Some(s) => match s.bounds() {
+                Some(b) => (s.id, b),
+                None => return false,
+            },
+            None => return false,
+        };
+        let cfg = EditConfig::default();
+
+        if let Some(session) = self.edit_session.as_ref() {
+            let box_bounds = session.bounds;
+            if edit_continues(sb, box_bounds, &cfg) {
+                // Grow the set and the box; keep tracking against the new extent.
+                let session = self.edit_session.as_mut().unwrap();
+                session.member_ids.push(latest_id);
+                session.bounds = union_rect(session.bounds, sb);
+            } else {
+                // The stroke left the box: recalculate the box, and let this
+                // stroke begin a fresh line/group of normal writing.
+                self.finalize_edit_session();
+                let n = self.document.scene.strokes().count();
+                self.group_start = n.saturating_sub(1);
+                self.line_start = n.saturating_sub(1);
+                self.current_line_y = Some((sb.min.y, sb.max.y));
+            }
+            return true;
+        }
+
+        // No active session: does this stroke begin one? An intersecting stroke
+        // always starts an edit and is treated as a non-rendered *indicator* (it
+        // means "edit this", not content). A stroke that merely sits very close
+        // beside the box (vertically overlapping) also starts an edit, but it is
+        // real content — the appended-symbol case.
+        let mut begin: Option<(usize, bool)> = None;
+        for (i, r) in self.recognized.iter().enumerate() {
+            if sb.intersects(&r.bounds) {
+                begin = Some((i, true)); // intersection → indicator
+                break;
+            }
+            if edit_begins_append(sb, r.bounds, &cfg) {
+                begin = Some((i, false)); // close beside → kept content
+                break;
+            }
+        }
+        let Some((idx, indicator)) = begin else {
+            return false;
+        };
+        self.begin_edit_session(idx, latest_id, sb, indicator);
+        true
+    }
+
+    /// Enter an edit of `recognized[idx]`: remove its typeset rendering, restore
+    /// its original handwriting to the scene, and seed the edit set.
+    ///
+    /// When `indicator` is true the triggering stroke was an *intersecting* one —
+    /// a gesture meaning "edit this", not content — so it is discarded (never
+    /// rendered) and left out of the set. When false (the close-beside case) the
+    /// stroke is real content and joins the set.
+    fn begin_edit_session(
+        &mut self,
+        idx: usize,
+        trigger_id: NodeId,
+        trigger_bounds: Rect,
+        indicator: bool,
+    ) {
+        let old = self.recognized.remove(idx);
+
+        // An indicator stroke is just an edit gesture: drop it from the scene.
+        if indicator {
+            self.document.scene.remove_node(trigger_id);
+        }
+
+        // Restore the original strokes. For the kept-content case, slot them just
+        // *before* the triggering stroke (the last node) so order reads
+        // originals-then-new; for the indicator case the trigger is gone, so
+        // simply append them.
+        let present: HashSet<NodeId> = self.document.scene.strokes().map(|s| s.id).collect();
+        let mut insert_at = if indicator {
+            self.document.scene.len()
+        } else {
+            self.document.scene.len().saturating_sub(1)
+        };
+        let mut original_ids = Vec::with_capacity(old.strokes.len());
+        for s in &old.strokes {
+            original_ids.push(s.id);
+            if !present.contains(&s.id) {
+                self.document
+                    .scene
+                    .insert_node(insert_at, SceneNode::from_stroke(s.clone()));
+                insert_at += 1;
+            }
+        }
+
+        let mut member_ids = original_ids.clone();
+        let bounds = if indicator {
+            old.bounds
+        } else {
+            member_ids.push(trigger_id);
+            union_rect(old.bounds, trigger_bounds)
+        };
+        self.edit_session = Some(EditSession {
+            old,
+            member_ids,
+            original_ids,
+            bounds,
+        });
+
+        // Editing churns the scene; restart normal line/group tracking so it
+        // doesn't span the edited region.
+        let n = self.document.scene.strokes().count();
+        self.group_start = n;
+        self.line_start = n;
+        self.current_line_y = None;
+        self.pending_equals_x = None;
+        self.watched_line_box = None;
+    }
+
+    /// Submit the active edit's stroke set for re-recognition. The result is
+    /// applied asynchronously via [`Engine::apply_recognition`] (success) or
+    /// [`Engine::dismiss_recognition`] (low confidence → revert).
+    fn finalize_edit_session(&mut self) {
+        let Some(session) = self.edit_session.take() else {
+            return;
+        };
+        // Collect the member strokes in scene (z) order, recomputing exact bounds.
+        let members: HashSet<NodeId> = session.member_ids.iter().copied().collect();
+        let strokes: Vec<Stroke> = self
+            .document
+            .scene
+            .strokes()
+            .filter(|s| members.contains(&s.id))
+            .cloned()
+            .collect();
+        if strokes.is_empty() {
             return;
         }
-        // Start the clock on first sighting.
-        for p in &mut self.pending_line_boxes {
-            if p.deadline.is_none() {
-                p.deadline = Some(now_secs + LINE_BOX_DELAY_SECS);
+        let bounds = strokes
+            .iter()
+            .filter_map(|s| s.bounds())
+            .reduce(union_rect)
+            .unwrap_or(session.bounds);
+
+        // Drive recognition through the normal queue (so the box renders while it
+        // runs), and record the edit so the result is applied with edit semantics.
+        self.content_boxes.push(ContentBox { bounds });
+        self.pending_recognitions
+            .push(RecognitionJob { bounds, strokes });
+        self.pending_edits.push(PendingEdit {
+            submit_bounds: bounds,
+            old: session.old,
+            member_ids: session.member_ids,
+            original_ids: session.original_ids,
+        });
+    }
+
+    /// Apply a successful edit re-recognition: remove all edit strokes, frame the
+    /// new result, and retain the strokes so the expression can be edited again.
+    fn apply_edit_success(&mut self, edit: PendingEdit, latex: String, svg: String) {
+        let bounds = edit.submit_bounds;
+        // Snapshot the member strokes before removing them (for future edits).
+        let members: HashSet<NodeId> = edit.member_ids.iter().copied().collect();
+        let strokes: Vec<Stroke> = self
+            .document
+            .scene
+            .strokes()
+            .filter(|s| members.contains(&s.id))
+            .cloned()
+            .collect();
+
+        let mut removed = 0usize;
+        for &id in &edit.member_ids {
+            if self.document.scene.remove_node(id).is_some() {
+                removed += 1;
             }
         }
-        let mut i = 0;
-        while i < self.pending_line_boxes.len() {
-            if self.pending_line_boxes[i]
-                .deadline
-                .is_some_and(|d| now_secs >= d)
-            {
-                let p = self.pending_line_boxes.remove(i);
-                let occupied = self.document.scene.strokes().any(|s| {
-                    s.bounds().is_some_and(|b| {
-                        let cy = (b.min.y + b.max.y) * 0.5;
-                        cy > p.gap_lo && cy < p.gap_hi
-                    })
-                });
-                if !occupied {
-                    self.push_content_box(p.bounds, p.strokes);
-                }
-                // else: false line break — drop the box and its strokes.
-            } else {
-                i += 1;
-            }
+        self.content_boxes.retain(|c| c.bounds != bounds);
+        self.pending_recognitions.retain(|j| j.bounds != bounds);
+        self.group_start = self.group_start.saturating_sub(removed);
+        self.line_start = self.line_start.saturating_sub(removed);
+
+        if latex.is_empty() {
+            // Nothing came back; fall back to the prior result rather than losing it.
+            self.recognized.push(edit.old);
+        } else {
+            self.recognized.push(RecognizedExpr {
+                bounds,
+                latex,
+                svg,
+                strokes,
+            });
         }
     }
 
-    /// Whether any deferred line-break boxes are still pending. Frontends use it
-    /// to keep requesting repaints so [`Engine::tick`] runs until they resolve.
-    pub fn has_pending_line_boxes(&self) -> bool {
-        !self.pending_line_boxes.is_empty()
+    /// Revert a low-confidence edit re-recognition: re-show the previous typeset
+    /// result, drop the restored original handwriting, but keep the user's newly
+    /// drawn strokes on the canvas.
+    fn revert_edit(&mut self, edit: PendingEdit) {
+        let bounds = edit.submit_bounds;
+        self.content_boxes.retain(|c| c.bounds != bounds);
+        self.pending_recognitions.retain(|j| j.bounds != bounds);
+
+        let mut removed = 0usize;
+        for &id in &edit.original_ids {
+            if self.document.scene.remove_node(id).is_some() {
+                removed += 1;
+            }
+        }
+        self.group_start = self.group_start.saturating_sub(removed);
+        self.line_start = self.line_start.saturating_sub(removed);
+
+        // Restore the previous recognized expression unchanged.
+        self.recognized.push(edit.old);
+    }
+
+    /// Manually abort the in-progress edit (the floating revert control): discard
+    /// every stroke in the edit set — the restored handwriting *and* anything
+    /// added during the session — and re-show the previous typeset result
+    /// untouched. A no-op if no edit is active.
+    pub fn revert_edit_session(&mut self) {
+        let Some(session) = self.edit_session.take() else {
+            return;
+        };
+        let mut removed = 0usize;
+        for &id in &session.member_ids {
+            if self.document.scene.remove_node(id).is_some() {
+                removed += 1;
+            }
+        }
+        self.group_start = self.group_start.saturating_sub(removed);
+        self.line_start = self.line_start.saturating_sub(removed);
+        self.recognized.push(session.old);
     }
 
     /// Programmatically insert an equals sign centered at the current cursor
@@ -1063,7 +1563,10 @@ impl Engine {
         self.pending_equals_x = None;
         self.pending_recognitions.clear();
         self.recognized.clear();
-        self.pending_line_boxes.clear();
+        self.watched_line_box = None;
+        self.clusters.clear();
+        self.edit_session = None;
+        self.pending_edits.clear();
         if !self.document.scene.is_empty() {
             self.history
                 .execute(DocumentCommand::clear(), &mut self.document);
@@ -1093,7 +1596,10 @@ impl Engine {
         self.pending_equals_x = None;
         self.pending_recognitions.clear();
         self.recognized.clear();
-        self.pending_line_boxes.clear();
+        self.watched_line_box = None;
+        self.clusters.clear();
+        self.edit_session = None;
+        self.pending_edits.clear();
         Ok(())
     }
 }
@@ -1102,6 +1608,83 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The smallest rectangle covering both `a` and `b`.
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    Rect {
+        min: a.min.min(b.min),
+        max: a.max.max(b.max),
+    }
+}
+
+/// Center x of a stroke's bounding box (0 for an empty stroke).
+fn stroke_center_x(s: &Stroke) -> f32 {
+    s.bounds().map(|b| (b.min.x + b.max.x) * 0.5).unwrap_or(0.0)
+}
+
+/// True if `s` is a flat, near-horizontal rule (a candidate fraction divider),
+/// per the slope and height-vs-width thresholds in `cfg`.
+fn is_horizontal_divider(s: &Stroke, cfg: &FractionConfig) -> bool {
+    let Some(b) = s.bounds() else {
+        return false;
+    };
+    let w = b.width();
+    let h = b.height();
+    if w <= f32::EPSILON || h > cfg.max_height_ratio * w {
+        return false;
+    }
+    match s.points.as_slice() {
+        [first, .., last] => {
+            let dx = (last.pos.x - first.pos.x).abs();
+            let dy = (last.pos.y - first.pos.y).abs();
+            dx > f32::EPSILON && dy / dx <= cfg.max_slope
+        }
+        _ => false,
+    }
+}
+
+/// Box one side of an equals sign, keeping only the strokes in the same cluster
+/// as the side's stroke nearest the sign — so a far, separately-clustered group
+/// on that side is left out. `near_is_max` selects the anchor by center x:
+/// `true` for the left side (nearest the sign = largest x), `false` for the right.
+fn cluster_side_box(
+    clusters: &mut StrokeClusters,
+    cands: &[&Stroke],
+    near_is_max: bool,
+) -> Option<(Rect, Vec<Stroke>)> {
+    let anchor = cands.iter().copied().reduce(|a, b| {
+        let take_b = if near_is_max {
+            stroke_center_x(b) > stroke_center_x(a)
+        } else {
+            stroke_center_x(b) < stroke_center_x(a)
+        };
+        if take_b {
+            b
+        } else {
+            a
+        }
+    })?;
+    let root = clusters.find(anchor.id);
+
+    let mut bounds: Option<Rect> = None;
+    let mut out: Vec<Stroke> = Vec::new();
+    for s in cands {
+        if clusters.find(s.id) != root {
+            continue;
+        }
+        if let Some(b) = s.bounds() {
+            bounds = Some(match bounds {
+                Some(acc) => Rect {
+                    min: acc.min.min(b.min),
+                    max: acc.max.max(b.max),
+                },
+                None => b,
+            });
+            out.push((*s).clone());
+        }
+    }
+    bounds.map(|b| (b, out))
 }
 
 #[cfg(test)]
@@ -1402,6 +1985,169 @@ mod tests {
         assert!(left_box.max.x < 50.0, "left box should be left of equals centre");
         // Right box should be entirely to the right of the equals sign.
         assert!(right_box.min.x > 50.0, "right box should be right of equals centre");
+    }
+
+    /// Draw a slanted content stroke followed by an equals sign, then convert the
+    /// resulting (single, left-side) content box into a recognized expression
+    /// labeled `latex`. Returns its world bounds.
+    fn setup_recognized(engine: &mut Engine, latex: &str) -> Rect {
+        // Slanted content so the box has real height; then a clean equals sign.
+        draw_stroke(engine, Vec2::new(300.0, 290.0), Vec2::new(340.0, 310.0));
+        draw_stroke(engine, Vec2::new(400.0, 300.0), Vec2::new(500.0, 300.0));
+        draw_stroke(engine, Vec2::new(400.0, 325.0), Vec2::new(500.0, 325.0));
+        let jobs = engine.take_pending_recognitions();
+        assert_eq!(jobs.len(), 1, "exactly one content box for the left side");
+        let job = jobs.into_iter().next().unwrap();
+        let bounds = job.bounds;
+        engine.apply_recognition(&job.stroke_ids(), bounds, latex.to_string(), String::new());
+        assert_eq!(engine.recognized().len(), 1);
+        bounds
+    }
+
+    #[test]
+    fn intersecting_stroke_edits_a_recognized_expr_and_rerecognizes() {
+        let mut engine = Engine::new();
+        engine.set_viewport(vp());
+        setup_recognized(&mut engine, "x");
+        let scene_before = engine.document().scene.len(); // the two equals bars
+
+        // An intersecting stroke is just an edit *indicator*: it starts the edit
+        // and is discarded (never rendered). The original handwriting is restored.
+        draw_stroke(&mut engine, Vec2::new(315.0, 295.0), Vec2::new(325.0, 305.0));
+        assert!(engine.recognized().is_empty(), "edit removes the typeset result");
+        assert!(engine.editing_bounds().is_some(), "an edit is in progress");
+        assert_eq!(
+            engine.document().scene.len(),
+            scene_before + 1,
+            "the indicator is discarded; only the restored original remains"
+        );
+
+        // A real edit stroke right beside the box joins the set.
+        draw_stroke(&mut engine, Vec2::new(342.0, 295.0), Vec2::new(350.0, 305.0));
+        assert!(
+            engine.take_pending_recognitions().is_empty(),
+            "still accumulating — no re-recognition yet"
+        );
+
+        // A stroke far outside the box ends the edit → the set is submitted.
+        draw_stroke(&mut engine, Vec2::new(700.0, 550.0), Vec2::new(710.0, 560.0));
+        let jobs = engine.take_pending_recognitions();
+        assert_eq!(jobs.len(), 1, "leaving the box submits the edit set");
+        let job = jobs.into_iter().next().unwrap();
+        assert_eq!(
+            job.stroke_ids().len(),
+            2,
+            "original + the edit stroke, but not the indicator"
+        );
+
+        // High confidence → the strokes are replaced by the new typeset result.
+        engine.apply_recognition(&job.stroke_ids(), job.bounds, "x+1".into(), String::new());
+        assert_eq!(engine.recognized().len(), 1);
+        assert_eq!(engine.recognized()[0].latex, "x+1");
+    }
+
+    #[test]
+    fn manual_revert_restores_previous_result_and_drops_edits() {
+        let mut engine = Engine::new();
+        engine.set_viewport(vp());
+        setup_recognized(&mut engine, "x");
+        let scene_before = engine.document().scene.len(); // the two equals bars
+
+        draw_stroke(&mut engine, Vec2::new(315.0, 295.0), Vec2::new(325.0, 305.0)); // indicator
+        draw_stroke(&mut engine, Vec2::new(342.0, 295.0), Vec2::new(350.0, 305.0)); // edit stroke
+        assert!(engine.editing_bounds().is_some());
+
+        engine.revert_edit_session();
+        assert!(engine.editing_bounds().is_none(), "edit ended");
+        assert_eq!(engine.recognized().len(), 1);
+        assert_eq!(engine.recognized()[0].latex, "x", "previous result restored");
+        assert_eq!(
+            engine.document().scene.len(),
+            scene_before,
+            "all edit strokes discarded; back to just the equals bars"
+        );
+    }
+
+    #[test]
+    fn close_appended_stroke_begins_an_edit_without_intersecting() {
+        let mut engine = Engine::new();
+        engine.set_viewport(vp());
+        let bounds = setup_recognized(&mut engine, "x");
+
+        // A stroke just to the right of the box (not overlapping it), in the same
+        // vertical band, still starts an edit (the appended-symbol case).
+        let right_screen_x = bounds.max.x + 400.0 + 4.0; // world→screen (+center.x), small gap
+        draw_stroke(
+            &mut engine,
+            Vec2::new(right_screen_x, 295.0),
+            Vec2::new(right_screen_x + 6.0, 305.0),
+        );
+        assert!(
+            engine.recognized().is_empty(),
+            "a close appended stroke begins an edit"
+        );
+    }
+
+    #[test]
+    fn low_confidence_edit_reverts_to_previous_result() {
+        let mut engine = Engine::new();
+        engine.set_viewport(vp());
+        setup_recognized(&mut engine, "x");
+
+        draw_stroke(&mut engine, Vec2::new(315.0, 295.0), Vec2::new(325.0, 305.0)); // indicator
+        draw_stroke(&mut engine, Vec2::new(342.0, 295.0), Vec2::new(350.0, 305.0)); // real edit stroke
+        draw_stroke(&mut engine, Vec2::new(700.0, 550.0), Vec2::new(710.0, 560.0)); // ends edit
+        let job = engine
+            .take_pending_recognitions()
+            .into_iter()
+            .next()
+            .expect("edit submitted");
+        let scene_with_set = engine.document().scene.len();
+
+        // Low confidence → revert: the previous typeset result comes back, the
+        // restored handwriting is dropped, the user's new stroke is kept.
+        engine.dismiss_recognition(job.bounds);
+        assert_eq!(engine.recognized().len(), 1);
+        assert_eq!(engine.recognized()[0].latex, "x", "previous result restored");
+        assert_eq!(
+            engine.document().scene.len(),
+            scene_with_set - 1,
+            "only the original handwriting stroke is removed; the new one is kept"
+        );
+    }
+
+    #[test]
+    fn compact_fraction_boxes_as_one_unit_on_next_line() {
+        let mut engine = Engine::new();
+        engine.set_viewport(vp());
+        // A compact fraction (small Y gaps → one line band): steep numerator,
+        // long horizontal bar, steep denominator. (Steep halves so the pair
+        // isn't mistaken for an equals sign.)
+        draw_stroke(&mut engine, Vec2::new(398.0, 292.0), Vec2::new(402.0, 296.0));
+        draw_stroke(&mut engine, Vec2::new(385.0, 300.0), Vec2::new(415.0, 300.0));
+        draw_stroke(&mut engine, Vec2::new(398.0, 304.0), Vec2::new(402.0, 308.0));
+        // No box yet (no line break within the compact band).
+        assert!(engine.content_boxes().is_empty());
+
+        // Go to a clearly separate new line below the fraction → the whole
+        // fraction is boxed at once (the bar is inside the band, not in the gap).
+        draw_stroke(&mut engine, Vec2::new(390.0, 330.0), Vec2::new(410.0, 334.0));
+        assert_eq!(engine.content_boxes().len(), 1, "one box for the whole fraction");
+    }
+
+    #[test]
+    fn divider_in_the_gap_reverts_the_converted_line() {
+        let mut engine = Engine::new();
+        engine.set_viewport(vp());
+        // Write a line, then a separate line below it → the first line is boxed
+        // (and queued for conversion) immediately.
+        draw_stroke(&mut engine, Vec2::new(398.0, 286.0), Vec2::new(402.0, 294.0)); // upper
+        draw_stroke(&mut engine, Vec2::new(398.0, 326.0), Vec2::new(402.0, 334.0)); // lower
+        assert_eq!(engine.content_boxes().len(), 1, "upper line boxed optimistically");
+
+        // Drop a horizontal divider into the gap between them → revert.
+        draw_stroke(&mut engine, Vec2::new(385.0, 310.0), Vec2::new(415.0, 310.0));
+        assert!(engine.content_boxes().is_empty(), "divider reverts the box");
     }
 
     #[test]

@@ -20,6 +20,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Whiteboard",
         native_options,
-        Box::new(|_cc| Ok(Box::new(WhiteboardApp::new()))),
+        Box::new(|cc| {
+            app::configure_style(&cc.egui_ctx);
+            Ok(Box::new(WhiteboardApp::new()))
+        }),
     )
 }

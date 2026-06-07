@@ -44,6 +44,10 @@ pub struct EqualsConfig {
     /// Maximum height-to-width ratio of the combined bounding box. Together with
     /// [`min_aspect`](Self::min_aspect) this brackets the target ≈ `0.5` (1:2).
     pub max_aspect: f32,
+    /// Maximum height of either individual bar as a fraction of the combined
+    /// box height. The bars of an `=` are thin; a tall stroke (e.g. a digit)
+    /// that happens to sit above/below a bar is rejected by this.
+    pub max_bar_height_ratio: f32,
 }
 
 impl Default for EqualsConfig {
@@ -55,6 +59,7 @@ impl Default for EqualsConfig {
             min_x_overlap_ratio: 0.25, // only 25% overlap required
             min_aspect: 0.15,       // bars can be drawn quite close together
             max_aspect: 0.90,       // bars can be drawn farther apart
+            max_bar_height_ratio: 0.35, // each bar must be thin vs the whole sign
         }
     }
 }
@@ -186,6 +191,13 @@ pub fn detect_equals_pair(a: &Stroke, b: &Stroke, cfg: &EqualsConfig) -> Option<
         return None;
     }
 
+    // 5. Each bar must be thin relative to the whole sign — rejects a tall
+    // stroke (like a digit) masquerading as a bar.
+    let max_bar_h = cfg.max_bar_height_ratio * h;
+    if ma.height > max_bar_h || mb.height > max_bar_h {
+        return None;
+    }
+
     // Label by vertical position (smaller y = top).
     let (top, bottom) = if ma.center.y <= mb.center.y {
         (a.id, b.id)
@@ -240,6 +252,16 @@ mod tests {
 
     fn line(id: u64, x0: f32, x1: f32, y: f32) -> Stroke {
         stroke(id, &[(x0, y), (x1, y)])
+    }
+
+    #[test]
+    fn rejects_a_tall_stroke_as_a_bar() {
+        // A thin bar above, and below it a wide stroke that is flat by its
+        // endpoints (so it passes the slope/aspect tests) but tall in its
+        // bounding box — like a digit. It's too tall to be a thin equals bar.
+        let bar = line(1, 0.0, 200.0, -10.0);
+        let tall = stroke(2, &[(0.0, 30.0), (100.0, 0.0), (200.0, 30.0), (100.0, 60.0)]);
+        assert!(detect_equals_pair(&bar, &tall, &EqualsConfig::default()).is_none());
     }
 
     #[test]

@@ -196,6 +196,21 @@ impl Scene {
         self.nodes = nodes;
     }
 
+    /// Mutable access to a stroke by id, if present. Used to rewrite a stroke's
+    /// geometry in place (e.g. straightening a recognized equals sign) while
+    /// keeping its id and z-order — so index-based bookkeeping stays valid.
+    pub fn stroke_mut(&mut self, id: NodeId) -> Option<&mut Stroke> {
+        for node in &mut self.nodes {
+            if node.id == id {
+                #[allow(irrefutable_let_patterns)]
+                if let NodeContent::Stroke(s) = &mut node.content {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
     /// Iterate over the raw stroke data in the scene.
     ///
     /// This is the access point future ML/recognition engines use to read
