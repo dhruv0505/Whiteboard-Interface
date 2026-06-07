@@ -7,20 +7,49 @@
 //!
 //! No stroke/camera/undo logic lives here.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Instant;
 
 use eframe::egui;
 
 use whiteboard_core::color::Color;
-use whiteboard_core::geometry::{Vec2, Viewport};
+use whiteboard_core::geometry::{Rect, Vec2, Viewport};
+use whiteboard_core::ids::NodeId;
 use whiteboard_core::input::{InputEvent, PointerButton, PointerDevice, PointerPhase};
 use whiteboard_core::tool::Tool;
 use whiteboard_document::engine::HANDLE_SCREEN_SIZE;
 use whiteboard_document::Engine;
+use whiteboard_ml::mathpix::MathpixCredentials;
 use whiteboard_renderer as renderer;
 
 /// Default file the Save/Load buttons read and write.
 const DOCUMENT_FILE: &str = "whiteboard_document.json";
+
+/// Recognitions below this confidence (0..1) are discarded, not converted.
+const MIN_RECOGNITION_CONFIDENCE: f32 = 0.5;
+
+/// A finished Mathpix recognition, sent from a worker thread back to the UI.
+struct RecogMsg {
+    stroke_ids: Vec<NodeId>,
+    bounds: Rect,
+    /// `(latex, svg, confidence)` on success; `svg` empty if none was returned,
+    /// `confidence` is 1.0 when Mathpix didn't report one.
+    result: Result<(String, String, f32), String>,
+}
+
+/// Cached render of one recognized expression. The parsed SVG `tree` is the
+/// resolution-independent source of truth (built once when the LaTeX appears or
+/// changes); `tex` is a rasterization of it at `tex_px_h` pixels tall, refreshed
+/// only when the on-screen size changes (i.e. on zoom, never on pan/redraw).
+struct MathRender {
+    tree: resvg::usvg::Tree,
+    /// Width / height of the SVG.
+    aspect: f32,
+    tex: Option<egui::TextureHandle>,
+    tex_px_h: u32,
+}
 
 /// The application state held across frames.
 pub struct WhiteboardApp {
@@ -29,15 +58,40 @@ pub struct WhiteboardApp {
     document_path: PathBuf,
     /// Transient status message shown in the toolbar.
     status: String,
+    /// Mathpix credentials loaded from the environment, if present.
+    mathpix: Option<MathpixCredentials>,
+    /// Channel worker threads use to return recognition results.
+    recog_tx: Sender<RecogMsg>,
+    recog_rx: Receiver<RecogMsg>,
+    /// Number of recognition requests currently in flight (for repaint/status).
+    recog_in_flight: usize,
+    /// Rendered-math cache, keyed by LaTeX source. Entries are rebuilt only when
+    /// the source changes and pruned when their expression disappears.
+    math_cache: HashMap<String, MathRender>,
+    /// Monotonic clock origin, used to feed [`Engine::tick`].
+    start: Instant,
 }
 
 impl WhiteboardApp {
     /// Construct the app with a fresh, empty document.
     pub fn new() -> Self {
+        let (recog_tx, recog_rx) = std::sync::mpsc::channel();
+        let mathpix = MathpixCredentials::from_env();
+        let status = if mathpix.is_none() {
+            "Mathpix disabled — set MATHPIX_APP_ID and MATHPIX_APP_KEY to enable recognition".to_string()
+        } else {
+            String::new()
+        };
         Self {
             engine: Engine::new(),
             document_path: PathBuf::from(DOCUMENT_FILE),
-            status: String::new(),
+            status,
+            mathpix,
+            recog_tx,
+            recog_rx,
+            recog_in_flight: 0,
+            math_cache: HashMap::new(),
+            start: Instant::now(),
         }
     }
 }
@@ -52,6 +106,14 @@ impl eframe::App for WhiteboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keyboard_shortcuts(ctx);
         self.toolbar(ctx);
+        // Advance time-based deferrals (the line-break grace window).
+        self.engine.tick(self.start.elapsed().as_secs_f64());
+        if self.engine.has_pending_line_boxes() {
+            // Keep ticking so a deferred box resolves even without further input.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.pump_recognition(ctx);
+        self.sync_math_cache(ctx);
         self.canvas(ctx);
     }
 }
@@ -234,6 +296,7 @@ impl WhiteboardApp {
                 self.draw_grid(&painter, origin);
                 self.draw_strokes(&painter, origin);
                 self.draw_equals_content_box(&painter, origin);
+                self.draw_recognized(&painter, origin);
                 self.draw_selection_overlay(&painter, origin);
                 self.draw_tool_cursor(ctx, &response, &painter);
 
@@ -242,6 +305,63 @@ impl WhiteboardApp {
                     ctx.request_repaint();
                 }
             });
+    }
+
+    /// Dispatch any newly finalized content boxes to Mathpix on worker threads,
+    /// then apply any results that have come back. Keeps the network call off the
+    /// UI thread so drawing stays smooth.
+    fn pump_recognition(&mut self, ctx: &egui::Context) {
+        // Dispatch pending jobs (only if credentials are configured).
+        let jobs = self.engine.take_pending_recognitions();
+        if !jobs.is_empty() {
+            if let Some(creds) = self.mathpix.clone() {
+                for job in jobs {
+                    let tx = self.recog_tx.clone();
+                    let creds = creds.clone();
+                    let ctx = ctx.clone();
+                    let stroke_ids = job.stroke_ids();
+                    let bounds = job.bounds;
+                    let strokes = job.strokes;
+                    self.recog_in_flight += 1;
+                    std::thread::spawn(move || {
+                        let result = whiteboard_ml::mathpix::recognize_strokes(&strokes, &creds)
+                            .map(|r| (r.latex, r.svg.unwrap_or_default(), r.confidence.unwrap_or(1.0)))
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(RecogMsg {
+                            stroke_ids,
+                            bounds,
+                            result,
+                        });
+                        ctx.request_repaint(); // wake the UI when the result lands
+                    });
+                }
+            }
+            // If no credentials, jobs are simply dropped (boxes stay un-recognized).
+        }
+
+        // Apply any results that have arrived.
+        while let Ok(msg) = self.recog_rx.try_recv() {
+            self.recog_in_flight = self.recog_in_flight.saturating_sub(1);
+            match msg.result {
+                Ok((latex, svg, confidence)) => {
+                    if confidence < MIN_RECOGNITION_CONFIDENCE {
+                        // Too uncertain — drop the box, keep the handwriting.
+                        self.engine.dismiss_recognition(msg.bounds);
+                        self.status = format!("Low confidence ({:.0}%) — left as is", confidence * 100.0);
+                    } else {
+                        self.engine
+                            .apply_recognition(&msg.stroke_ids, msg.bounds, latex, svg);
+                    }
+                }
+                Err(e) => {
+                    self.status = format!("Recognition failed: {e}");
+                }
+            }
+        }
+
+        if self.recog_in_flight > 0 {
+            ctx.request_repaint();
+        }
     }
 
     /// Map this frame's egui pointer/scroll state to [`InputEvent`]s.
@@ -364,6 +484,98 @@ impl WhiteboardApp {
                 fill,
                 egui::Stroke::new(1.5, color),
             );
+        }
+    }
+
+    /// Draw recognized expressions: blit each one's cached, typeset-math texture
+    /// (built by [`Self::sync_math_cache`]) into its box, aspect-preserved. Falls
+    /// back to showing the LaTeX source if no render is available yet.
+    fn draw_recognized(&self, painter: &egui::Painter, origin: egui::Pos2) {
+        let camera = self.engine.camera();
+        let viewport = self.engine.viewport();
+        for r in self.engine.recognized() {
+            let min = to_pos(camera.world_to_screen(r.bounds.min, viewport), origin);
+            let max = to_pos(camera.world_to_screen(r.bounds.max, viewport), origin);
+            let box_rect = egui::Rect::from_two_pos(min, max);
+
+            if let Some(tex) = self.math_cache.get(&r.latex).and_then(|m| m.tex.as_ref()) {
+                let aspect = self.math_cache[&r.latex].aspect;
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                painter.image(tex.id(), contain(box_rect, aspect), uv, egui::Color32::WHITE);
+                continue;
+            }
+
+            // Fallback: source text until a render exists.
+            let font_size = (r.bounds.height() * camera.zoom * 0.6).clamp(10.0, 40.0);
+            painter.text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &r.latex,
+                egui::FontId::monospace(font_size),
+                egui::Color32::from_rgb(20, 60, 30),
+            );
+        }
+    }
+
+    /// Rebuild the rendered-math cache for the current recognitions.
+    ///
+    /// Per expression: parse its SVG into a vector tree **once** (on first sight
+    /// or when the LaTeX source changes), then rasterize that tree to a texture
+    /// only when its on-screen pixel height changes — i.e. on zoom, never during
+    /// panning or ordinary redraws. The LaTeX→SVG step already happened once, at
+    /// recognition time.
+    fn sync_math_cache(&mut self, ctx: &egui::Context) {
+        // Drop cache entries whose expression no longer exists (invalidation).
+        let live: std::collections::HashSet<String> =
+            self.engine.recognized().iter().map(|r| r.latex.clone()).collect();
+        self.math_cache.retain(|k, _| live.contains(k));
+
+        let zoom = self.engine.camera().zoom;
+        let ppp = ctx.pixels_per_point();
+
+        // Snapshot so the engine borrow is released before mutating the cache.
+        let items: Vec<(String, String, f32, f32)> = self
+            .engine
+            .recognized()
+            .iter()
+            .filter(|r| !r.svg.is_empty())
+            .map(|r| (r.latex.clone(), r.svg.clone(), r.bounds.width(), r.bounds.height()))
+            .collect();
+
+        for (latex, svg, w, h) in items {
+            // Parse the SVG into a resolution-independent tree once per source.
+            if !self.math_cache.contains_key(&latex) {
+                let opt = resvg::usvg::Options::default();
+                let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) else {
+                    continue;
+                };
+                let size = tree.size();
+                let aspect = if size.height() > 0.0 {
+                    size.width() / size.height()
+                } else {
+                    1.0
+                };
+                self.math_cache.insert(
+                    latex.clone(),
+                    MathRender { tree, aspect, tex: None, tex_px_h: 0 },
+                );
+            }
+            let entry = self.math_cache.get_mut(&latex).unwrap();
+
+            // On-screen drawn height in device pixels, aspect-fit into the box.
+            let mut draw_h = h * zoom;
+            if draw_h * entry.aspect > w * zoom {
+                draw_h = (w * zoom) / entry.aspect;
+            }
+            let target = (draw_h * ppp).round().clamp(8.0, 2048.0) as u32;
+
+            // Re-rasterize only when the target size actually changed.
+            if entry.tex.is_none() || entry.tex_px_h != target {
+                if let Some(tex) = rasterize_svg(ctx, &entry.tree, target) {
+                    entry.tex = Some(tex);
+                    entry.tex_px_h = target;
+                }
+            }
         }
     }
 
@@ -537,6 +749,49 @@ fn push_button_events(
 #[inline]
 fn to_pos(v: Vec2, origin: egui::Pos2) -> egui::Pos2 {
     egui::pos2(v.x + origin.x, v.y + origin.y)
+}
+
+/// The largest rect of the given `aspect` (w/h) that fits inside `rect`, centered.
+fn contain(rect: egui::Rect, aspect: f32) -> egui::Rect {
+    let (bw, bh) = (rect.width(), rect.height());
+    let mut w = bh * aspect;
+    let mut h = bh;
+    if w > bw {
+        w = bw;
+        h = bw / aspect.max(1e-3);
+    }
+    egui::Rect::from_center_size(rect.center(), egui::vec2(w, h))
+}
+
+/// Rasterize a cached SVG `tree` to a `target_h`-pixel-tall egui texture.
+/// Returns `None` if the tree has no area or a pixmap can't be allocated.
+fn rasterize_svg(
+    ctx: &egui::Context,
+    tree: &resvg::usvg::Tree,
+    target_h: u32,
+) -> Option<egui::TextureHandle> {
+    let size = tree.size();
+    if size.height() <= 0.0 {
+        return None;
+    }
+    let scale = target_h as f32 / size.height();
+    let w = (size.width() * scale).ceil().max(1.0) as u32;
+    let h = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+
+    // tiny-skia pixels are premultiplied RGBA, matching Color32's expectation.
+    let pixels: Vec<egui::Color32> = pixmap
+        .pixels()
+        .iter()
+        .map(|p| egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()))
+        .collect();
+    let image = egui::ColorImage {
+        size: [w as usize, h as usize],
+        pixels,
+    };
+    Some(ctx.load_texture("math", image, egui::TextureOptions::LINEAR))
 }
 
 /// Convert a backend-neutral color to egui's color type.

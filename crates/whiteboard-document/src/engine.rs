@@ -39,6 +39,57 @@ pub const ERASER_SCREEN_RADIUS: f32 = 12.0;
 /// Side length, in **screen pixels**, of a selection's corner resize handle.
 pub const HANDLE_SCREEN_SIZE: f32 = 10.0;
 
+/// A content box queued for handwriting recognition (e.g. via Mathpix).
+///
+/// Produced whenever the engine finalizes a content box. The frontend drains
+/// these with [`Engine::take_pending_recognitions`], runs recognition off the
+/// hot path, and feeds the result back via [`Engine::apply_recognition`].
+#[derive(Clone, Debug)]
+pub struct RecognitionJob {
+    /// World-space box around the strokes.
+    pub bounds: Rect,
+    /// A snapshot (clones) of the strokes inside the box, in draw order.
+    pub strokes: Vec<Stroke>,
+}
+
+impl RecognitionJob {
+    /// The ids of the strokes captured by this job.
+    pub fn stroke_ids(&self) -> Vec<NodeId> {
+        self.strokes.iter().map(|s| s.id).collect()
+    }
+}
+
+/// Seconds a line-break content box is held back before being committed, so the
+/// writer can fill content between the lines and cancel a false line break.
+pub const LINE_BOX_DELAY_SECS: f64 = 3.0;
+
+/// A line-break content box awaiting confirmation. If, once
+/// [`LINE_BOX_DELAY_SECS`] elapses, any stroke sits vertically in the gap
+/// between the two lines, the box is dropped instead of created.
+#[derive(Clone, Debug)]
+struct PendingLineBox {
+    bounds: Rect,
+    strokes: Vec<Stroke>,
+    /// Vertical gap (world Y) to watch: completed line's bottom..new line's top.
+    gap_lo: f32,
+    gap_hi: f32,
+    /// Monotonic deadline (seconds); set lazily on the first poll.
+    deadline: Option<f64>,
+}
+
+/// A recognized expression: the box it occupied, the LaTeX it became, and a
+/// rendered SVG of the typeset math (empty if rendering was unavailable).
+#[derive(Clone, Debug)]
+pub struct RecognizedExpr {
+    /// World-space box the original strokes occupied.
+    pub bounds: Rect,
+    /// Recognized LaTeX (math delimiters stripped). Doubles as the cache key for
+    /// the frontend's rendered-math cache, so a changed source invalidates it.
+    pub latex: String,
+    /// Rendered SVG of the math (resolution-independent); empty if none.
+    pub svg: String,
+}
+
 /// The current pointer-driven interaction.
 enum Interaction {
     /// Nothing in progress.
@@ -94,6 +145,15 @@ pub struct Engine {
     pending_equals_x: Option<(f32, f32, usize, usize)>,
     /// Running Y extents (world-space min and max) of the current line of writing.
     current_line_y: Option<(f32, f32)>,
+    /// Content boxes finalized but not yet picked up for recognition. Drained by
+    /// the frontend each frame; kept 1:1 with the tail of `content_boxes` until
+    /// drained.
+    pending_recognitions: Vec<RecognitionJob>,
+    /// Completed recognitions, drawn as LaTeX in place of the original strokes.
+    recognized: Vec<RecognizedExpr>,
+    /// Line-break boxes held back pending the [`LINE_BOX_DELAY_SECS`] grace
+    /// window (see [`PendingLineBox`]).
+    pending_line_boxes: Vec<PendingLineBox>,
 }
 
 impl Engine {
@@ -114,6 +174,9 @@ impl Engine {
             line_start: 0,
             pending_equals_x: None,
             current_line_y: None,
+            pending_recognitions: Vec::new(),
+            recognized: Vec::new(),
+            pending_line_boxes: Vec::new(),
         }
     }
 
@@ -647,11 +710,17 @@ impl Engine {
         if group_end > self.group_start {
             let mut left: Option<Rect> = None;
             let mut right: Option<Rect> = None;
+            let mut left_strokes: Vec<Stroke> = Vec::new();
+            let mut right_strokes: Vec<Stroke> = Vec::new();
 
             for s in &strokes[self.group_start..group_end] {
                 if let Some(b) = s.bounds() {
                     let center_x = (b.min.x + b.max.x) * 0.5;
-                    let acc = if center_x < split_x { &mut left } else { &mut right };
+                    let (acc, bucket) = if center_x < split_x {
+                        (&mut left, &mut left_strokes)
+                    } else {
+                        (&mut right, &mut right_strokes)
+                    };
                     *acc = Some(match *acc {
                         Some(prev) => Rect {
                             min: prev.min.min(b.min),
@@ -659,14 +728,15 @@ impl Engine {
                         },
                         None => b,
                     });
+                    bucket.push((*s).clone());
                 }
             }
 
             if let Some(bounds) = left {
-                self.content_boxes.push(ContentBox { bounds });
+                self.push_content_box(bounds, left_strokes);
             }
             if let Some(bounds) = right {
-                self.content_boxes.push(ContentBox { bounds });
+                self.push_content_box(bounds, right_strokes);
             }
         }
 
@@ -685,6 +755,75 @@ impl Engine {
     /// All content boxes accumulated so far, one per detected equals sign.
     pub fn content_boxes(&self) -> &[ContentBox] {
         &self.content_boxes
+    }
+
+    /// Push a content box and enqueue a matching recognition job. Both lists
+    /// grow together so a revoked box can drop its pending job by bounds.
+    fn push_content_box(&mut self, bounds: Rect, strokes: Vec<Stroke>) {
+        self.content_boxes.push(ContentBox { bounds });
+        self.pending_recognitions
+            .push(RecognitionJob { bounds, strokes });
+    }
+
+    /// Drain the queued recognition jobs. The frontend calls this each frame and
+    /// runs recognition off the hot path, then reports results back via
+    /// [`Engine::apply_recognition`].
+    pub fn take_pending_recognitions(&mut self) -> Vec<RecognitionJob> {
+        std::mem::take(&mut self.pending_recognitions)
+    }
+
+    /// Completed recognitions, for the frontend to draw as LaTeX.
+    pub fn recognized(&self) -> &[RecognizedExpr] {
+        &self.recognized
+    }
+
+    /// Apply a recognition result: remove the recognized strokes from the scene,
+    /// drop the (now-redundant) content box covering them, and record the LaTeX
+    /// for display. Stroke-index bookkeeping for the detectors is shifted to
+    /// account for the removed strokes.
+    ///
+    /// Note: removal is direct (not part of undo history) since recognition is an
+    /// asynchronous background action.
+    pub fn apply_recognition(
+        &mut self,
+        stroke_ids: &[NodeId],
+        bounds: Rect,
+        latex: String,
+        svg: String,
+    ) {
+        let mut removed = 0usize;
+        for &id in stroke_ids {
+            if self.document.scene.remove_node(id).is_some() {
+                removed += 1;
+            }
+        }
+
+        // Drop the content box that framed these strokes (matched by bounds).
+        if let Some(pos) = self.content_boxes.iter().position(|c| c.bounds == bounds) {
+            self.content_boxes.remove(pos);
+        }
+
+        // Removed strokes all preceded the current group/line cursors, so shift
+        // those indices down by however many were actually removed.
+        self.group_start = self.group_start.saturating_sub(removed);
+        self.line_start = self.line_start.saturating_sub(removed);
+
+        if !latex.is_empty() {
+            self.recognized.push(RecognizedExpr {
+                bounds,
+                latex,
+                svg,
+            });
+        }
+    }
+
+    /// Dismiss a recognition without converting: remove the content box framing
+    /// the strokes but leave the handwriting untouched. Used when recognition
+    /// confidence is too low to trust.
+    pub fn dismiss_recognition(&mut self, bounds: Rect) {
+        if let Some(pos) = self.content_boxes.iter().position(|c| c.bounds == bounds) {
+            self.content_boxes.remove(pos);
+        }
     }
 
     /// Called after every stroke commit. Runs equals detection first; if the
@@ -724,8 +863,15 @@ impl Engine {
         let center_x = (b.min.x + b.max.x) * 0.5;
 
         if center_x >= eq_min_x && center_x <= eq_max_x {
-            // Remove the boxes just pushed by equals detection.
+            // Capture the bounds being revoked so any not-yet-drained recognition
+            // jobs for them can be dropped too.
+            let revoked: Vec<Rect> = self.content_boxes[boxes_start..]
+                .iter()
+                .map(|c| c.bounds)
+                .collect();
             self.content_boxes.truncate(boxes_start);
+            self.pending_recognitions
+                .retain(|j| !revoked.iter().any(|r| *r == j.bounds));
             // Restore group_start so the equals bars and their preceding strokes
             // are re-included in the next group.
             self.group_start = prev_group_start;
@@ -750,6 +896,7 @@ impl Engine {
                 // Seal the previous line — box strokes from line_start..n-1.
                 if n - 1 > self.line_start {
                     let mut bounds: Option<Rect> = None;
+                    let mut line_strokes: Vec<Stroke> = Vec::new();
                     for s in &strokes[self.line_start..n - 1] {
                         if let Some(b) = s.bounds() {
                             bounds = Some(match bounds {
@@ -759,10 +906,22 @@ impl Engine {
                                 },
                                 None => b,
                             });
+                            line_strokes.push((*s).clone());
                         }
                     }
                     if let Some(bounds) = bounds {
-                        self.content_boxes.push(ContentBox { bounds });
+                        // Defer the box: the writer might still fill content
+                        // *between* the two lines (e.g. a fraction), which would
+                        // make this a false line break. The vertical gap to watch
+                        // is between the completed line's bottom and the new
+                        // line's top.
+                        self.pending_line_boxes.push(PendingLineBox {
+                            bounds,
+                            strokes: line_strokes,
+                            gap_lo: line_y_max,
+                            gap_hi: lb.min.y,
+                            deadline: None,
+                        });
                     }
                 }
                 self.line_start = n - 1;
@@ -778,6 +937,52 @@ impl Engine {
         } else {
             self.current_line_y = Some((lb.min.y, lb.max.y));
         }
+    }
+
+    /// Advance time-based deferrals. Frontends call this each frame with a
+    /// monotonic clock in seconds (e.g. seconds since app start).
+    ///
+    /// For each deferred line-break box whose grace window has elapsed, the box
+    /// is created only if no stroke now occupies the vertical gap between the two
+    /// lines; otherwise it's dropped (the line break was a false positive — the
+    /// writer filled the space between, e.g. with a fraction).
+    pub fn tick(&mut self, now_secs: f64) {
+        if self.pending_line_boxes.is_empty() {
+            return;
+        }
+        // Start the clock on first sighting.
+        for p in &mut self.pending_line_boxes {
+            if p.deadline.is_none() {
+                p.deadline = Some(now_secs + LINE_BOX_DELAY_SECS);
+            }
+        }
+        let mut i = 0;
+        while i < self.pending_line_boxes.len() {
+            if self.pending_line_boxes[i]
+                .deadline
+                .is_some_and(|d| now_secs >= d)
+            {
+                let p = self.pending_line_boxes.remove(i);
+                let occupied = self.document.scene.strokes().any(|s| {
+                    s.bounds().is_some_and(|b| {
+                        let cy = (b.min.y + b.max.y) * 0.5;
+                        cy > p.gap_lo && cy < p.gap_hi
+                    })
+                });
+                if !occupied {
+                    self.push_content_box(p.bounds, p.strokes);
+                }
+                // else: false line break — drop the box and its strokes.
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Whether any deferred line-break boxes are still pending. Frontends use it
+    /// to keep requesting repaints so [`Engine::tick`] runs until they resolve.
+    pub fn has_pending_line_boxes(&self) -> bool {
+        !self.pending_line_boxes.is_empty()
     }
 
     /// Programmatically insert an equals sign centered at the current cursor
@@ -856,6 +1061,9 @@ impl Engine {
         self.line_start = 0;
         self.current_line_y = None;
         self.pending_equals_x = None;
+        self.pending_recognitions.clear();
+        self.recognized.clear();
+        self.pending_line_boxes.clear();
         if !self.document.scene.is_empty() {
             self.history
                 .execute(DocumentCommand::clear(), &mut self.document);
@@ -883,6 +1091,9 @@ impl Engine {
         self.line_start = 0;
         self.current_line_y = None;
         self.pending_equals_x = None;
+        self.pending_recognitions.clear();
+        self.recognized.clear();
+        self.pending_line_boxes.clear();
         Ok(())
     }
 }

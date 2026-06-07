@@ -49,13 +49,25 @@ Tunable thresholds (`EqualsConfig` in `whiteboard-ml`):
 |---|---|---|
 | `max_slope` | 0.50 (≈27°) | Maximum `\|dy/dx\|` for a bar to count as horizontal |
 | `max_height_ratio` | 0.40 | Max bow height relative to bar width |
-| `min_length_ratio` | 0.50 | Shorter bar must be ≥ 50 % of longer bar's width |
-| `min_x_overlap_ratio` | 0.40 | Bars must overlap horizontally by ≥ 40 % |
+| `min_length_ratio` | 0.30 | Shorter bar must be ≥ 30 % of longer bar's width |
+| `min_x_overlap_ratio` | 0.25 | Bars must overlap horizontally by ≥ 25 % |
 | `min_aspect` | 0.15 | Combined box height:width lower bound |
 | `max_aspect` | 0.90 | Combined box height:width upper bound |
 
+Strokes left of the `=` and strokes right of it are boxed separately. If the very next stroke after an `=` lands between the bars, that detection is revoked.
+
 ### Line break
 When a new stroke's top edge lands ≥ `max(0.25 × line_height, 8 world units)` below the current line's bottom edge, a line break is detected and a content box is drawn around the completed line. Equals-sign bars are never misread as a line break.
+
+### Mathpix recognition & rendering
+Each finalized content box is sent to the [Mathpix v3/strokes](https://docs.mathpix.com/#process-strokes) API on a background thread (set `MATHPIX_APP_ID` and `MATHPIX_APP_KEY`; recognition is skipped if unset). On success the handwriting is removed and replaced by the **typeset math**:
+
+- Mathpix returns LaTeX **and** a rendered SVG (`data_options.include_svg`).
+- The SVG is parsed into a vector tree **once** (cached, keyed by LaTeX source).
+- That tree is rasterized to a texture only when its on-screen pixel size changes — i.e. on zoom, never during panning or ordinary redraws — so the result stays crisp at any scale.
+- The cache is invalidated only when the LaTeX source changes.
+
+The HTTP integration lives behind the `mathpix` cargo feature (on by default for the desktop app, off for the GUI-free crates).
 
 ---
 

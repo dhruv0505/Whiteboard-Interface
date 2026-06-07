@@ -8,6 +8,8 @@ description = "GUI-independent document model: scene graph, engine, undo/redo co
 
 [dependencies]
 whiteboard-core = { workspace = true }
+# Only the GUI-free detectors are used here; the workspace default disables the
+# `mathpix` feature, so no HTTP stack is pulled into this crate.
 whiteboard-ml = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

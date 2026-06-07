@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Stubbed ML support: recognition interfaces over raw stroke data (not yet implemented)."
+description = "ML support: recognition interfaces over raw stroke data, plus a Mathpix v3/strokes integration."
+
+[features]
+# `mathpix` pulls in the blocking HTTP client. Disable it (`--no-default-features`)
+# for GUI-free / wasm32 builds that can't link a native HTTP stack.
+default = ["mathpix"]
+mathpix = ["dep:reqwest", "dep:serde_json"]
 
 [dependencies]
 whiteboard-core = { workspace = true }
+reqwest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }

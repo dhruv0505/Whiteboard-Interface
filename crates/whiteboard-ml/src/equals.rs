@@ -51,8 +51,8 @@ impl Default for EqualsConfig {
         Self {
             max_slope: 0.50,        // ≈27° — freehand lines often drift a bit
             max_height_ratio: 0.40, // allows noticeably bowed/wobbly bars
-            min_length_ratio: 0.5,
-            min_x_overlap_ratio: 0.4,
+            min_length_ratio: 0.30, // one bar can be ~30% as wide as the other
+            min_x_overlap_ratio: 0.25, // only 25% overlap required
             min_aspect: 0.15,       // bars can be drawn quite close together
             max_aspect: 0.90,       // bars can be drawn farther apart
         }
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn rejects_mismatched_lengths() {
         let top = line(1, 0.0, 100.0, 0.0);
-        let bottom = line(2, 0.0, 30.0, 25.0); // only 30% as long
+        let bottom = line(2, 0.0, 20.0, 25.0); // only 20% as long — below the 30% threshold
         assert!(detect_equals_pair(&top, &bottom, &EqualsConfig::default()).is_none());
     }
 

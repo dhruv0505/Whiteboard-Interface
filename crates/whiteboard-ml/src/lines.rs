@@ -5,7 +5,6 @@
 //! lands well below the current line's bottom edge — specifically, by more than
 //! `gap_factor × current_line_height` (with an absolute floor of `min_gap`).
 
-use whiteboard_core::geometry::Vec2;
 use whiteboard_core::stroke::Stroke;
 
 /// Tunable thresholds for line-break detection.
@@ -54,6 +53,7 @@ pub fn is_new_line(
 mod tests {
     use super::*;
     use whiteboard_core::color::Color;
+    use whiteboard_core::geometry::Vec2;
     use whiteboard_core::ids::NodeId;
     use whiteboard_core::stroke::StrokePoint;
 

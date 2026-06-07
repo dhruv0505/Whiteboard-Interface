@@ -17,4 +17,7 @@ whiteboard-document = { workspace = true }
 whiteboard-renderer = { workspace = true }
 # Declared so PDF/ML seams compile alongside the app and are ready to wire in.
 whiteboard-pdf = { workspace = true }
-whiteboard-ml = { workspace = true }
+# The frontend enables `mathpix` to run the Mathpix v3/strokes recognition.
+whiteboard-ml = { workspace = true, features = ["mathpix"] }
+# Renders cached LaTeX SVGs to textures (bundles usvg + tiny-skia).
+resvg = "0.44"

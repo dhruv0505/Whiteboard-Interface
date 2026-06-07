@@ -14,9 +14,13 @@ use whiteboard_core::stroke::Stroke;
 
 pub mod equals;
 pub mod lines;
+#[cfg(feature = "mathpix")]
+pub mod mathpix;
 
 pub use equals::{detect_equals, detect_equals_pair, ContentBox, EqualsConfig, EqualsMatch};
 pub use lines::{is_new_line, LineConfig};
+#[cfg(feature = "mathpix")]
+pub use mathpix::{recognize_strokes, MathpixCredentials, MathpixError, MathpixResult};
 
 /// The result of a recognition pass.
 #[derive(Clone, Debug, Default, PartialEq)]

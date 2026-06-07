@@ -22,13 +22,18 @@ authors = ["Whiteboard contributors"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 eframe = "0.29"
+# Blocking HTTP client used by the Mathpix recognition integration. `rustls-tls`
+# avoids a system OpenSSL dependency on all desktop targets.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
 # Internal crates.
 whiteboard-core = { path = "crates/whiteboard-core" }
 whiteboard-document = { path = "crates/whiteboard-document" }
 whiteboard-renderer = { path = "crates/whiteboard-renderer" }
 whiteboard-pdf = { path = "crates/whiteboard-pdf" }
-whiteboard-ml = { path = "crates/whiteboard-ml" }
+# `default-features = false` here so the GUI-free crates can use the detectors
+# without the Mathpix HTTP stack; the desktop frontend opts into `mathpix`.
+whiteboard-ml = { path = "crates/whiteboard-ml", default-features = false }
 
 # Optimize dependencies even in debug builds for smooth interaction while developing.
 [profile.dev.package."*"]
